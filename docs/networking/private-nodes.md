@@ -6,7 +6,7 @@ This page explains how to control external IP assignment and subnetwork placemen
 
 Karpenter discovers an existing RUNNING node pool in your cluster and reads its network configuration (subnetwork, private-node setting, kubelet settings). It does not create dedicated template pools. See [Bootstrap pool selection](../bootstrap-pool.md) for details on pool selection and the fallback behaviour when no pool exists.
 
-Image resolution queries GCP image catalogs directly (`gke-node-images` for Container-Optimized OS, `ubuntu-os-gke-cloud` for Ubuntu) and does not depend on the bootstrap pool's boot disk.
+Image resolution queries GCP image catalogs directly (`gke-node-images` for Container-Optimized OS, `ubuntu-os-gke-cloud` before GKE 1.36 and `gke-ubuntu-node-images` from 1.36 for Ubuntu) and does not depend on the bootstrap pool's boot disk.
 
 ## Cluster-level private nodes
 
@@ -106,6 +106,7 @@ Secondary interfaces inherit the `enablePrivateNodes` setting from the top level
 | `networkTags`                                            | Instance (all interfaces) | GCP firewall rule targets                  |
 | `networkConfig.subnetwork`                               | Primary interface         | Which subnetwork to attach                 |
 | `networkConfig.enablePrivateNodes`                       | All interfaces            | Whether to assign an external IPv4 address |
+| `networkConfig.canIpForward`                             | All interfaces            | Whether to enable IP forwarding            |
 | `networkConfig.additionalNetworkInterfaces[].network`    | Per secondary interface   | Which VPC network to attach                |
 | `networkConfig.additionalNetworkInterfaces[].subnetwork` | Per secondary interface   | Which subnetwork to attach                 |
 | `subnetRangeName` / `subnetRangeNames`                   | Primary interface         | Secondary IP range(s) for pod IPs          |

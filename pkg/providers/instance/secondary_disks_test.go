@@ -23,8 +23,8 @@ import (
 	"github.com/stretchr/testify/require"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/apis/v1alpha1"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/metadata"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/metadata"
 )
 
 func TestSecondaryBootDisksFiltersOnlyConfiguredSecondaryDisks(t *testing.T) {
@@ -59,7 +59,7 @@ func TestBuildInstance_DropsStaleSourceSecondaryBootDiskMetadata(t *testing.T) {
 		makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
 		"us-central1-a", "karpenter-secondary-boot-disk-test",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(&v1alpha1.GCENodeClass{}),
 	)
 
 	require.NoError(t, err)
@@ -81,7 +81,7 @@ func TestBuildInstance_SecondaryBootDiskMetadata(t *testing.T) {
 		makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
 		"us-central1-a", "karpenter-secondary-boot-disk-test",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(nodeClass),
 	)
 
 	require.NoError(t, err)

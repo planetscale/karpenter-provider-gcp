@@ -4,15 +4,29 @@
 
 Provision nodes without a public IP address. Requires [Cloud NAT](https://cloud.google.com/nat/docs/gke-example) for outbound internet access.
 
-See [`examples/nodeclass/private-nodes-gcenodeclass.yaml`](https://github.com/cloudpilot-ai/karpenter-provider-gcp/blob/main/examples/nodeclass/private-nodes-gcenodeclass.yaml).
+See [`examples/nodeclass/private-nodes-gcenodeclass.yaml`](https://github.com/karpenter-gcp/karpenter-provider-gcp/blob/main/examples/nodeclass/private-nodes-gcenodeclass.yaml).
 
 See [Private Nodes](../networking/private-nodes.md) for prerequisites and caveats.
+
+## IP forwarding
+
+Set `spec.networkConfig.canIpForward: true` on a `GCENodeClass` to enable Compute Engine IP forwarding on VMs Karpenter creates for that class. The default is `false`.
+
+```yaml
+spec:
+  networkConfig:
+    canIpForward: true
+```
+
+This relaxes Compute Engine's source IP checks on every VM interface. Enable it only on dedicated NodePools that need forwarding and restrict who can edit their GCENodeClasses. Configure any required guest forwarding, firewall rules and NAT separately. See [Compute Engine IP forwarding](https://docs.cloud.google.com/vpc/docs/using-routes#enable_ip_forwarding_for_instances).
+
+Changing the value marks existing NodeClaims as drifted. Karpenter applies the new value when it creates replacement VMs, subject to the NodePool's disruption settings.
 
 ## Custom subnetwork
 
 Place Karpenter nodes in a specific subnetwork, rather than the cluster's default subnet.
 
-See [`examples/nodeclass/subnetwork-override-gcenodeclass.yaml`](https://github.com/cloudpilot-ai/karpenter-provider-gcp/blob/main/examples/nodeclass/subnetwork-override-gcenodeclass.yaml).
+See [`examples/nodeclass/subnetwork-override-gcenodeclass.yaml`](https://github.com/karpenter-gcp/karpenter-provider-gcp/blob/main/examples/nodeclass/subnetwork-override-gcenodeclass.yaml).
 
 Combine with `enablePrivateNodes: true` to put nodes in a private subnet:
 
@@ -40,7 +54,7 @@ spec:
     - gke-example-additional
 ```
 
-See [`examples/nodeclass/subnet-ranges-gcenodeclass.yaml`](https://github.com/cloudpilot-ai/karpenter-provider-gcp/blob/main/examples/nodeclass/subnet-ranges-gcenodeclass.yaml).
+See [`examples/nodeclass/subnet-ranges-gcenodeclass.yaml`](https://github.com/karpenter-gcp/karpenter-provider-gcp/blob/main/examples/nodeclass/subnet-ranges-gcenodeclass.yaml).
 
 The deprecated `subnetRangeName` and `subnetRangeNames` are mutually exclusive. Either field completely replaces the discovered range list; it is not merged with cluster ranges. Resolved names and optional integer `totalFreeIP` counts appear on `status.subnetRanges`. Zero means a reported zero; an omitted count means unknown capacity.
 

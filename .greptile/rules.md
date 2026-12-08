@@ -15,7 +15,7 @@ Flag changes that duplicate GKE API reads across providers, let bootstrap metada
 
 For new or materially changed GCENodeClass settings with a GKE equivalent, prefer the names, nesting, and semantics operators already know from [GKE NodeConfig](https://docs.cloud.google.com/kubernetes-engine/docs/reference/rest/v1/NodeConfig) and [Terraform `google_container_node_pool.node_config`](https://registry.terraform.io/providers/hashicorp/google/latest/docs/resources/container_node_pool#node_config). Translate Terraform snake_case to Kubernetes camelCase; do not copy HCL syntax or add a `spec.nodeConfig` wrapper, since `spec` already holds node configuration.
 
-Examples motivated by review of [#718](https://github.com/cloudpilot-ai/karpenter-provider-gcp/pull/718#discussion_r4432047492) and [#727](https://github.com/cloudpilot-ai/karpenter-provider-gcp/pull/727):
+Examples motivated by review of [#718](https://github.com/karpenter-gcp/karpenter-provider-gcp/pull/718#discussion_r4432047492) and [#727](https://github.com/karpenter-gcp/karpenter-provider-gcp/pull/727):
 
 - Prefer `spec.advancedMachineFeatures.threadsPerCore` (Terraform `node_config.advanced_machine_features.threads_per_core`), not a flat `spec.threadsPerCore`.
 - Prefer `spec.gvnic.enabled` (Terraform `node_config.gvnic.enabled`), not a raw GCE `spec.networkConfig.nicType` enum.
@@ -24,6 +24,18 @@ Examples motivated by review of [#718](https://github.com/cloudpilot-ai/karpente
 Compare types, allowed values, units, defaults, and omitted versus explicit false/zero behavior, not just spelling. Allow Kubernetes API conventions and documented differences required by Karpenter scheduling, direct GCE provisioning, or backward compatibility. Do not demand Terraform resource lifecycle behavior, support for every GKE feature, or renames of unchanged existing fields.
 
 Only flag concrete, avoidable mismatches introduced or materially changed by the PR. Cite the equivalent GKE/Terraform field and reference, suggest the aligned API shape, and account for any documented reason for divergence. Verify that generated CRDs, reference docs, and examples match the chosen API; do not report an already-correct nested field or a justified exception as a violation.
+
+## Fuzz coverage for untrusted-input parsers and verifiers
+
+Criteria, rationale and references live in [proposals/0017-fuzzing.md](../proposals/0017-fuzzing.md); do not restate them in review comments.
+
+Expect a native Go fuzz target (`FuzzXxx(f *testing.F)` in a `fuzz_test.go` or `*_fuzz_test.go` file next to the code) for new or materially changed Go code only when all three hold: untrusted bytes cross a trust boundary, the code has its own parsing or verification logic, and a bug is a vulnerability. Rank by impact: approval and credential-trust decisions first, then hand-written decoders, then policy behind a standard-library parser.
+
+Do not request a target for values already decoded by Kubernetes or GCP client libraries or the API server schema, pure policy or state logic, thin wrappers over a standard-library parser, generated code or `vendor/`. Do not ask for longer fuzzing campaigns or coverage targets, and recommend a target only when no equivalent exists.
+
+Check an existing target for seeds (a valid input and its empty, truncated and corrupted forms) and a stated property that is checked independently of the code under test. When a signature or checksum gate stops mutated bytes from reaching the logic, expect a structure-aware target too. Use `pkg/controllers/csr/fuzz_test.go` as the pattern.
+
+A missing target is medium severity; a target with no stated property or no seeds is low. A minimized crasher belongs under `testdata/fuzz/` as a regression case; treat one in untrusted-input handling as potentially security-sensitive (see `SECURITY.md`).
 
 ## End-to-end coverage opportunities
 

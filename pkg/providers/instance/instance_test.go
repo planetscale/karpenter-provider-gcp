@@ -48,13 +48,13 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/apis/v1alpha1"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/metadata"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/operator/options"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/instancetype"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/nodepooltemplate"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/utils"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/metadata"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/operator/options"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/instancetype"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/nodepooltemplate"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils"
 )
 
 func TestIsInsufficientCapacityErrorMatchesCode(t *testing.T) {
@@ -253,9 +253,9 @@ func TestInsufficientCapacityBackoffTTL(t *testing.T) {
 	}
 }
 
-func requireStoredTTL(t *testing.T, c *cache.Cache, instanceType, zone, capacityType string, want time.Duration) {
+func requireStoredTTL(t *testing.T, c *cache.Cache, zone, capacityType string, want time.Duration) {
 	t.Helper()
-	_, expiration, found := c.GetWithExpiration(fmt.Sprintf("%s:%s:%s", capacityType, instanceType, zone))
+	_, expiration, found := c.GetWithExpiration(fmt.Sprintf("%s:n2-standard-4:%s", capacityType, zone))
 	require.True(t, found, "offering must be marked unavailable")
 	require.WithinDuration(t, time.Now().Add(want), expiration, 5*time.Second)
 }
@@ -283,7 +283,7 @@ func TestHandleZoneOperationErrorUnsupportedConfiguration(t *testing.T) {
 	require.True(t, cloudprovider.IsInsufficientCapacityError(err))
 	require.ErrorContains(t, err, "n2-standard-4 on-demand/us-east4-a unsupported configuration 1h0m0s")
 	require.ErrorContains(t, err, "reason=configuration_availability")
-	requireStoredTTL(t, c, "n2-standard-4", "us-east4-a", karpv1.CapacityTypeOnDemand, options.DefaultUnsupportedConfigurationTTL)
+	requireStoredTTL(t, c, "us-east4-a", karpv1.CapacityTypeOnDemand, options.DefaultUnsupportedConfigurationTTL)
 }
 
 // A capacity error returned synchronously by Insert is classified by code:
@@ -317,14 +317,14 @@ func TestGetOrCreateInstanceInsertCapacityError(t *testing.T) {
 			c := cache.New(unavailableofferings.DefaultTTL, unavailableofferings.CleanupInterval)
 			p.unavailableOfferings = unavailableofferings.NewUnavailableOfferingsWithCache(c)
 
-			_, _, retryable, err := p.getOrCreateInstance(context.Background(), spotOrOnDemandNodeClaim(), &v1alpha1.GCENodeClass{}, makeNonGPUIT(),
+			_, _, retryable, err := p.getOrCreateInstance(context.Background(), spotOrOnDemandNodeClaim(), imagesReadyNodeClass(), makeNonGPUIT(),
 				makeSourceMetadata("max-pods-per-node=110"),
 				makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
 				"us-central1-a", karpv1.CapacityTypeOnDemand, nil, nil, 0, nil)
 
 			require.True(t, cloudprovider.IsInsufficientCapacityError(err))
 			require.Equal(t, tt.wantRetryable, retryable)
-			requireStoredTTL(t, c, "n2-standard-4", "us-central1-a", karpv1.CapacityTypeOnDemand, tt.wantTTL)
+			requireStoredTTL(t, c, "us-central1-a", karpv1.CapacityTypeOnDemand, tt.wantTTL)
 		})
 	}
 }
@@ -433,8 +433,8 @@ func TestMarkQuotaExceededMarksAllZonesForCapacityType(t *testing.T) {
 
 	require.True(t, cloudprovider.IsInsufficientCapacityError(err))
 	require.ErrorContains(t, err, "n2-standard-4 on-demand/us-central1-a quota exceeded 2h0m0s")
-	requireStoredTTL(t, c, "n2-standard-4", "us-central1-a", karpv1.CapacityTypeOnDemand, ttl)
-	requireStoredTTL(t, c, "n2-standard-4", "us-central1-b", karpv1.CapacityTypeOnDemand, ttl)
+	requireStoredTTL(t, c, "us-central1-a", karpv1.CapacityTypeOnDemand, ttl)
+	requireStoredTTL(t, c, "us-central1-b", karpv1.CapacityTypeOnDemand, ttl)
 	_, found := c.Get(fmt.Sprintf("%s:%s:%s", karpv1.CapacityTypeSpot, "n2-standard-4", "us-central1-b"))
 	require.False(t, found, "spot quota is separate from on-demand quota")
 }
@@ -457,7 +457,7 @@ func TestGetOrCreateInstanceQuotaExceededDisabled(t *testing.T) {
 	p.unavailableOfferings = unavailableofferings.NewUnavailableOfferingsWithCache(c)
 	ctx := options.ToContext(context.Background(), &options.Options{QuotaExceededTTL: 0})
 
-	_, _, retryable, err := p.getOrCreateInstance(ctx, spotOrOnDemandNodeClaim(), &v1alpha1.GCENodeClass{}, makeNonGPUIT(),
+	_, _, retryable, err := p.getOrCreateInstance(ctx, spotOrOnDemandNodeClaim(), imagesReadyNodeClass(), makeNonGPUIT(),
 		makeSourceMetadata("max-pods-per-node=110"),
 		makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
 		"us-central1-a", karpv1.CapacityTypeOnDemand, nil, nil, 0, nil)
@@ -495,7 +495,7 @@ func TestGetOrCreateInstanceResourceNotReady(t *testing.T) {
 	c := cache.New(unavailableofferings.DefaultTTL, unavailableofferings.CleanupInterval)
 	p.unavailableOfferings = unavailableofferings.NewUnavailableOfferingsWithCache(c)
 
-	_, _, retryable, err := p.getOrCreateInstance(context.Background(), spotOrOnDemandNodeClaim(), &v1alpha1.GCENodeClass{}, makeNonGPUIT(),
+	_, _, retryable, err := p.getOrCreateInstance(context.Background(), spotOrOnDemandNodeClaim(), imagesReadyNodeClass(), makeNonGPUIT(),
 		makeSourceMetadata("max-pods-per-node=110"),
 		makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
 		"us-central1-a", karpv1.CapacityTypeOnDemand, nil, nil, 0, nil)
@@ -507,6 +507,56 @@ func TestGetOrCreateInstanceResourceNotReady(t *testing.T) {
 	require.ErrorAs(t, err, &createErr)
 	require.Equal(t, "ResourceNotReady", createErr.ConditionReason)
 	require.Empty(t, c.Items(), "the offering must not be marked unavailable")
+}
+
+const bootDiskTooSmallMessage = "Invalid value for field 'resource.disks[0].initializeParams.diskSizeGb': '11'. Requested disk size cannot be smaller than the image size (12 GB)"
+
+func TestGetOrCreateInstanceBootDiskTooSmall(t *testing.T) {
+	t.Parallel()
+
+	inserts := 0
+	p := newFakeComputeProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		inserts++
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]any{"error": map[string]any{
+			"code":    http.StatusBadRequest,
+			"message": bootDiskTooSmallMessage,
+			"errors":  []map[string]string{{"reason": "invalid", "message": bootDiskTooSmallMessage}},
+		}})
+	}))
+	p.computeDefaultSA = "123-compute@developer.gserviceaccount.com"
+	c := cache.New(unavailableofferings.DefaultTTL, unavailableofferings.CleanupInterval)
+	p.unavailableOfferings = unavailableofferings.NewUnavailableOfferingsWithCache(c)
+
+	_, _, retryable, err := p.getOrCreateInstance(context.Background(), spotOrOnDemandNodeClaim(), imagesReadyNodeClass(), makeNonGPUIT(),
+		makeSourceMetadata("max-pods-per-node=110"),
+		makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
+		"us-central1-a", karpv1.CapacityTypeOnDemand, nil, nil, 0, nil)
+
+	require.Error(t, err)
+	require.False(t, retryable, "the same disk is rejected for every instance type and zone")
+	require.False(t, cloudprovider.IsInsufficientCapacityError(err), "a too small disk is not a capacity signal")
+	var createErr *cloudprovider.CreateError
+	require.ErrorAs(t, err, &createErr)
+	require.Equal(t, BootDiskTooSmallReason, createErr.ConditionReason)
+	require.Contains(t, createErr.ConditionMessage, "sizeGiB")
+	require.ErrorContains(t, err, "12 GB", "the GCE error that names the image size is kept")
+	require.Equal(t, 1, inserts)
+	require.Empty(t, c.Items(), "the offering must not be marked unavailable")
+}
+
+func TestIsBootDiskTooSmallError(t *testing.T) {
+	t.Parallel()
+
+	require.True(t, isBootDiskTooSmallError(&googleapi.Error{Code: http.StatusBadRequest, Message: bootDiskTooSmallMessage}))
+	require.True(t, isBootDiskTooSmallError(fmt.Errorf("wrapped: %w", &googleapi.Error{Message: bootDiskTooSmallMessage})))
+	require.False(t, isBootDiskTooSmallError(&googleapi.Error{Message: "Invalid value for field 'resource.disks[1].initializeParams.diskSizeGb': '1'. Disk size must be at least 10 GB"}))
+	require.False(t, isBootDiskTooSmallError(&googleapi.Error{Errors: []googleapi.ErrorItem{{Reason: "resourceNotReady"}}}))
+	require.False(t, isBootDiskTooSmallError(fmt.Errorf("not a googleapi error")))
 }
 
 func TestIsResourceNotReadyError(t *testing.T) {
@@ -537,6 +587,9 @@ func newFakeComputeProvider(t *testing.T, handler http.Handler) *DefaultProvider
 		subnetProvider: emptySubnetProvider{},
 		gkeProvider:    &fakeGKEProvider{},
 		instanceCache:  cache.New(instanceCacheExpiration, instanceCacheExpiration),
+		bootstrapProvider: bootstrapFunc(func(context.Context, string, string) (metadata.BootstrapRelease, error) {
+			return testLaunchImage(&v1alpha1.GCENodeClass{}).Bootstrap, nil
+		}),
 	}
 }
 
@@ -582,7 +635,7 @@ func TestSetupInstanceMetadata_RebuildsLabelsAndTaintsFromTarget(t *testing.T) {
 		Overhead: &cloudprovider.InstanceTypeOverhead{KubeReserved: corev1.ResourceList{}},
 	}
 
-	patched, err := p.setupInstanceMetadata(context.Background(), meta, nodeClass, instanceType, nodeClaim, "europe-west4-c", karpv1.CapacityTypeOnDemand, false, 0, 0)
+	patched, err := p.setupInstanceMetadata(context.Background(), meta, nodeClass, instanceType, nodeClaim, "europe-west4-c", karpv1.CapacityTypeOnDemand, false, 0, 0, testLaunchImage(nodeClass).Bootstrap)
 	require.NoError(t, err)
 
 	computeMetadata, err := patched.ToComputeMetadata()
@@ -1050,13 +1103,19 @@ func bootDiskNodeClass(category v1alpha1.DiskCategory, iops, throughput *int64) 
 	}
 }
 
+func TestRenderDiskProperties_RequiresPreparedBootImage(t *testing.T) {
+	p := &DefaultProvider{projectID: "my-project"}
+	_, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), bootDiskNodeClass("pd-ssd", nil, nil), "us-central1-a", 0, nil, "")
+	require.ErrorContains(t, err, "no target image provided for boot disk")
+}
+
 func TestRenderDiskProperties_NoProvisioningWhenFieldsAreNil(t *testing.T) {
 	t.Parallel()
 
 	p := &DefaultProvider{projectID: "my-project"}
 	nodeClass := bootDiskNodeClass("pd-ssd", nil, nil)
 
-	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil)
+	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil, testLaunchImage(nodeClass).SourceImage)
 	require.NoError(t, err)
 
 	require.Len(t, disks, 1)
@@ -1075,7 +1134,7 @@ func TestRenderDiskProperties_DeviceName(t *testing.T) {
 		v1alpha1.Disk{SecondaryBootImage: "projects/project-a/global/images/cache-image", SecondaryBootMode: "CONTAINER_IMAGE_CACHE"},
 	)
 
-	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil)
+	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil, testLaunchImage(nodeClass).SourceImage)
 	require.NoError(t, err)
 	require.Len(t, disks, 4)
 
@@ -1107,7 +1166,7 @@ func TestRenderDiskProperties_InheritsNodeClassLabels(t *testing.T) {
 	nodeClaim := spotOrOnDemandNodeClaim()
 	nodeClaim.Labels = map[string]string{karpv1.NodePoolLabelKey: "test-pool"}
 
-	disks, err := p.renderDiskProperties(amd64InstanceType(), nodeClaim, nodeClass, "us-central1-a", 0, nil)
+	disks, err := p.renderDiskProperties(amd64InstanceType(), nodeClaim, nodeClass, "us-central1-a", 0, nil, testLaunchImage(nodeClass).SourceImage)
 	require.NoError(t, err)
 	require.Len(t, disks, 2)
 	wantLabels := map[string]string{
@@ -1135,7 +1194,7 @@ func TestRenderDiskProperties_InheritsNodeClassLabels(t *testing.T) {
 	require.Equal(t, "dev", disks[1].InitializeParams.Labels["env"])
 
 	nodeClass.Spec.Labels = nil
-	disks, err = p.renderDiskProperties(amd64InstanceType(), nodeClaim, nodeClass, "us-central1-a", 0, nil)
+	disks, err = p.renderDiskProperties(amd64InstanceType(), nodeClaim, nodeClass, "us-central1-a", 0, nil, testLaunchImage(nodeClass).SourceImage)
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{
 		utils.SanitizeGCELabelValue(utils.LabelNodePoolKey):     "test-pool",
@@ -1153,7 +1212,7 @@ func TestRenderDiskProperties_OmitsEmptyDiskCategory(t *testing.T) {
 	p := &DefaultProvider{projectID: "my-project"}
 	nodeClass := bootDiskNodeClass("", nil, nil)
 
-	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil)
+	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil, testLaunchImage(nodeClass).SourceImage)
 	require.NoError(t, err)
 
 	require.Len(t, disks, 1)
@@ -1166,7 +1225,7 @@ func TestRenderDiskProperties_SetsProvisionedIOPS(t *testing.T) {
 	p := &DefaultProvider{projectID: "my-project"}
 	nodeClass := bootDiskNodeClass("pd-extreme", ptr.To(int64(5000)), nil)
 
-	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil)
+	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil, testLaunchImage(nodeClass).SourceImage)
 	require.NoError(t, err)
 
 	require.Len(t, disks, 1)
@@ -1180,7 +1239,7 @@ func TestRenderDiskProperties_SetsProvisionedThroughput(t *testing.T) {
 	p := &DefaultProvider{projectID: "my-project"}
 	nodeClass := bootDiskNodeClass("hyperdisk-throughput", nil, ptr.To(int64(500)))
 
-	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil)
+	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil, testLaunchImage(nodeClass).SourceImage)
 	require.NoError(t, err)
 
 	require.Len(t, disks, 1)
@@ -1194,7 +1253,7 @@ func TestRenderDiskProperties_SetsBothIOPSAndThroughput(t *testing.T) {
 	p := &DefaultProvider{projectID: "my-project"}
 	nodeClass := bootDiskNodeClass("hyperdisk-balanced", ptr.To(int64(10000)), ptr.To(int64(400)))
 
-	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil)
+	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil, testLaunchImage(nodeClass).SourceImage)
 	require.NoError(t, err)
 
 	require.Len(t, disks, 1)
@@ -1257,7 +1316,7 @@ func TestRenderDiskProperties_SsdCountEmitsScratchDisks(t *testing.T) {
 			it := amd64InstanceType()
 			it.Name = tc.instanceTypeName
 			p := &DefaultProvider{projectID: "my-project"}
-			disks, err := p.renderDiskProperties(it, spotOrOnDemandNodeClaim(), nc, "us-central1-a", tc.ssdCount, nil)
+			disks, err := p.renderDiskProperties(it, spotOrOnDemandNodeClaim(), nc, "us-central1-a", tc.ssdCount, nil, testLaunchImage(nc).SourceImage)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantScratchCount, countScratch(disks),
 				"expected %d SCRATCH local-SSD disks", tc.wantScratchCount)
@@ -1301,7 +1360,7 @@ func TestRenderDiskProperties_MultipleDisksSetProvisioningIndependently(t *testi
 		},
 	}
 
-	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil)
+	disks, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, nil, testLaunchImage(nodeClass).SourceImage)
 	require.NoError(t, err)
 
 	require.Len(t, disks, 2)
@@ -1472,6 +1531,56 @@ func TestSetupNetworkInterfaces(t *testing.T) {
 
 		require.Equal(t, "/26", result[0].AliasIpRanges[0].IpCidrRange)
 	})
+
+	t.Run("maxPods above 256 requests a /22 alias range", func(t *testing.T) {
+		t.Parallel()
+
+		maxPods := int32(512)
+		nodeClass := &v1alpha1.GCENodeClass{
+			Spec: v1alpha1.GCENodeClassSpec{
+				KubeletConfiguration: &v1alpha1.KubeletConfiguration{MaxPods: &maxPods},
+			},
+		}
+		cluster := makeCluster("net", "subnet", "pods", false)
+		result := p.setupNetworkInterfaces(cluster, nodeClass)
+
+		require.Equal(t, "/22", result[0].AliasIpRanges[0].IpCidrRange)
+	})
+}
+
+// TestPodCIDRRange pins the GKE flexible Pod CIDR table
+// (https://cloud.google.com/kubernetes-engine/docs/how-to/flexible-pod-cidr):
+// every block holds at least twice maxPods addresses, up to /22 for 512 pods.
+func TestPodCIDRRange(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		maxPods int32
+		want    int32
+	}{
+		{8, 28},
+		{9, 27},
+		{16, 27},
+		{17, 26},
+		{32, 26},
+		{33, 25},
+		{64, 25},
+		{65, 24},
+		{110, 24},
+		{128, 24},
+		{129, 23},
+		{256, 23},
+		{257, 22},
+		{300, 22},
+		{512, 22},
+		// The CRD rejects values above 512; the provider must not widen the block past GKE's /22.
+		{513, 22},
+	} {
+		t.Run(fmt.Sprintf("maxPods %d", tc.maxPods), func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, podCIDRRange(tc.maxPods))
+		})
+	}
 }
 
 func TestSetupNetworkInterfaces_AdditionalInterfaceWithSubnetwork(t *testing.T) {
@@ -1862,8 +1971,9 @@ func spotAndOnDemandIT(name string, spotPrice, onDemandPrice float64) *cloudprov
 func imagesReadyNodeClass() *v1alpha1.GCENodeClass {
 	nodeClass := &v1alpha1.GCENodeClass{}
 	nodeClass.Status.Images = []v1alpha1.Image{{
-		SourceImage:  "projects/gke-node-images/global/images/gke-cos",
-		Requirements: []corev1.NodeSelectorRequirement{{Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{"amd64"}}},
+		SourceImage:       "projects/gke-node-images/global/images/gke-cos",
+		KubernetesVersion: "1.36.4-gke.2046003",
+		Requirements:      []corev1.NodeSelectorRequirement{{Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{"amd64"}}},
 	}}
 	nodeClass.StatusConditions().SetTrue(v1alpha1.ConditionTypeImagesReady)
 	return nodeClass
@@ -1890,7 +2000,7 @@ func TestCreate_FallsBackToOnDemandAfterSpotStockout(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, karpv1.CapacityTypeOnDemand, instance.CapacityType)
 	require.Equal(t, []string{"n2-standard-4/spot", "n2-standard-4/on-demand"}, inserts())
-	requireStoredTTL(t, c, "n2-standard-4", "us-central1-a", karpv1.CapacityTypeSpot, options.DefaultStockoutTTL)
+	requireStoredTTL(t, c, "us-central1-a", karpv1.CapacityTypeSpot, options.DefaultStockoutTTL)
 }
 
 func TestCreate_FallbackOrdersInstanceTypesByOnDemandPrice(t *testing.T) {
@@ -2047,7 +2157,7 @@ func TestBuildInstance_UsesExternalCapacityTypeNotRecomputed(t *testing.T) {
 		cluster,
 		"us-central1-a", "karpenter-test",
 		karpv1.CapacityTypeSpot, // externally decided by Create() — must not be recomputed
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(&v1alpha1.GCENodeClass{}),
 	)
 	require.NoError(t, err)
 
@@ -2060,6 +2170,46 @@ func TestBuildInstance_UsesExternalCapacityTypeNotRecomputed(t *testing.T) {
 	got := kubeLabelsFrom(t, instance)
 	require.NotContains(t, got, "gke-gpu-driver-version", "non-GPU instance must not get GPU driver version label")
 	require.NotContains(t, got, "gke-accelerator", "non-GPU instance must not get accelerator label")
+}
+
+func TestShieldedInstanceConfigSerialization(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name   string
+		config *v1alpha1.ShieldedInstanceConfig
+		want   string
+	}{
+		{name: "omitted", want: `{}`},
+		{name: "empty", config: &v1alpha1.ShieldedInstanceConfig{}, want: `{"shieldedInstanceConfig":{}}`},
+		{
+			name: "enabled",
+			config: &v1alpha1.ShieldedInstanceConfig{
+				EnableSecureBoot: lo.ToPtr(true), EnableVtpm: lo.ToPtr(true), EnableIntegrityMonitoring: lo.ToPtr(true),
+			},
+			want: `{"shieldedInstanceConfig":{"enableSecureBoot":true,"enableVtpm":true,"enableIntegrityMonitoring":true}}`,
+		},
+		{
+			name: "explicit false",
+			config: &v1alpha1.ShieldedInstanceConfig{
+				EnableSecureBoot: lo.ToPtr(false), EnableVtpm: lo.ToPtr(false), EnableIntegrityMonitoring: lo.ToPtr(false),
+			},
+			want: `{"shieldedInstanceConfig":{"enableSecureBoot":false,"enableVtpm":false,"enableIntegrityMonitoring":false}}`,
+		},
+		{
+			name:   "unspecified fields remain omitted",
+			config: &v1alpha1.ShieldedInstanceConfig{EnableSecureBoot: lo.ToPtr(false)},
+			want:   `{"shieldedInstanceConfig":{"enableSecureBoot":false}}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			instance := &compute.Instance{ShieldedInstanceConfig: setupShieldedInstanceConfig(tt.config)}
+			got, err := json.Marshal(instance)
+			require.NoError(t, err)
+			require.JSONEq(t, tt.want, string(got))
+		})
+	}
 }
 
 func TestInstanceTypeHasGPU(t *testing.T) {
@@ -2124,7 +2274,7 @@ func TestBuildInstance_GPUTaintInjected(t *testing.T) {
 		cluster,
 		"us-central1-a", "karpenter-gpu-test",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(nc),
 	)
 
 	require.NoError(t, err)
@@ -2179,7 +2329,7 @@ func TestBuildInstance_GPUTaintNotInjectedWhenDisabled(t *testing.T) {
 		cluster,
 		"us-central1-a", "karpenter-gpu-test",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(nc),
 	)
 
 	require.NoError(t, err)
@@ -2228,15 +2378,9 @@ func makeGPUIT() *cloudprovider.InstanceType {
 	}
 }
 
-// requiredSourceKubeEnv holds the kube-env entries that validateSourceKubeEnv
-// requires in every source template.
-// requiredSourceKubeEnv is the kube-env subset that every source template must
-// have. The archive URLs are fixtures and are never fetched by these tests.
+// The source supplies cluster context only; release artifacts are target-owned.
 const requiredSourceKubeEnv = "CA_CERT: test-ca\n" +
-	"KUBE_MANIFESTS_TAR_URL: https://storage.googleapis.com/gke-release/kubernetes/release/v1.35.8-gke.1796000/kubernetes-manifests.tar.gz\n" +
-	"KUBERNETES_MASTER_NAME: 10.0.0.2\n" +
-	"SERVER_BINARY_TAR_HASH: amd64-sha512\n" +
-	"SERVER_BINARY_TAR_URL: https://storage.googleapis.com/gke-release/kubernetes/release/v1.35.8-gke.1796000/kubernetes-server-linux-amd64.tar.gz\n"
+	"KUBERNETES_MASTER_NAME: 10.0.0.2\n"
 
 func makeSourceMetadata(kubeLabels string) *compute.Metadata {
 	return computeMetadataValues(map[string]string{
@@ -2295,7 +2439,7 @@ func TestBuildInstance_SortsMetadataAfterAllPatches(t *testing.T) {
 		makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
 		"us-central1-a", "karpenter-sort-test",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(nodeClass),
 	)
 	require.NoError(t, err)
 
@@ -2303,6 +2447,40 @@ func TestBuildInstance_SortsMetadataAfterAllPatches(t *testing.T) {
 	want := append([]string(nil), got...)
 	sort.Strings(want)
 	require.Equal(t, want, got)
+}
+
+func TestBuildInstance_CanIPForward(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		networkConfig *v1alpha1.NetworkConfig
+		want          json.RawMessage
+	}{
+		{name: "no network config"},
+		{name: "omitted", networkConfig: &v1alpha1.NetworkConfig{EnablePrivateNodes: ptr.To(true)}},
+		{name: "disabled", networkConfig: &v1alpha1.NetworkConfig{CanIPForward: false}},
+		{name: "enabled", networkConfig: &v1alpha1.NetworkConfig{CanIPForward: true}, want: json.RawMessage("true")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			nodeClass := &v1alpha1.GCENodeClass{Spec: v1alpha1.GCENodeClassSpec{NetworkConfig: tt.networkConfig}}
+			instance, err := makeProvider().buildInstance(
+				context.Background(),
+				spotOrOnDemandNodeClaim(), nodeClass, makeNonGPUIT(), makeSourceMetadata("max-pods-per-node=110,max-pods=110"),
+				makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
+				"us-central1-a", "karpenter-forwarding-test", karpv1.CapacityTypeOnDemand, nil, 0, "pods", testLaunchImage(nodeClass),
+			)
+			require.NoError(t, err)
+
+			body, err := json.Marshal(instance)
+			require.NoError(t, err)
+			var request map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(body, &request))
+			require.Equal(t, tt.want, request["canIpForward"])
+		})
+	}
 }
 
 func TestBuildInstance_ResourceManagerTags(t *testing.T) {
@@ -2341,7 +2519,7 @@ func TestBuildInstance_ResourceManagerTags(t *testing.T) {
 				makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
 				"us-central1-a", "karpenter-rmtags-test",
 				karpv1.CapacityTypeOnDemand,
-				nil, 0, "pods",
+				nil, 0, "pods", testLaunchImage(nodeClass),
 			)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, instance.Params)
@@ -2381,7 +2559,7 @@ func TestBuildInstance_DiskTypeLabels(t *testing.T) {
 		cluster,
 		"us-central1-a", "karpenter-disk-label-test",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(nodeClass),
 	)
 
 	require.NoError(t, err)
@@ -2407,7 +2585,7 @@ func TestBuildInstance_RebuildsGCELabelsWithoutTemplateIdentityLabelInheritance(
 		makeCluster("net", "subnet", "pods", false),
 		"us-central1-a", "karpenter-identity-test",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(nodeClass),
 	)
 
 	require.NoError(t, err)
@@ -2450,7 +2628,7 @@ func TestBuildInstance_GPUDriverVersionLabel(t *testing.T) {
 				makeCluster("net", "subnet", "pods", false),
 				"us-central1-a", "karpenter-gpu-test",
 				karpv1.CapacityTypeOnDemand,
-				nil, 0, "pods",
+				nil, 0, "pods", testLaunchImage(nc),
 			)
 			require.NoError(t, err)
 			kl := kubeLabelsFrom(t, instance)
@@ -2497,7 +2675,7 @@ func TestBuildInstance_GPUDriverVersionNotInjectedForNonGPU(t *testing.T) {
 		makeCluster("net", "subnet", "pods", false),
 		"us-central1-a", "karpenter-test",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(nc),
 	)
 	require.NoError(t, err)
 	got := kubeLabelsFrom(t, instance)
@@ -2519,7 +2697,7 @@ func TestBuildInstance_GPUDriverVersionOverridesTemplate(t *testing.T) {
 		makeCluster("net", "subnet", "pods", false),
 		"us-central1-a", "karpenter-gpu-test",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(nc),
 	)
 	require.NoError(t, err)
 	got := kubeLabelsFrom(t, instance)
@@ -2556,7 +2734,7 @@ func TestBuildInstance_NodePoolLabelDoesNotOverrideGPUDriverAtBootTime(t *testin
 		makeCluster("net", "subnet", "pods", false),
 		"us-central1-a", "karpenter-gpu-test",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(nc),
 	)
 	require.NoError(t, err)
 	got := kubeLabelsFrom(t, instance)
@@ -2629,7 +2807,7 @@ func TestBuildInstance_DoesNotCopyKubernetesSchedulingLabelsToGCELabels(t *testi
 		makeCluster("net", "subnet", "pods", false),
 		"us-central1-f", "karpenter-no-label-leak",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(nodeClass),
 	)
 
 	require.NoError(t, err)
@@ -3287,7 +3465,7 @@ func buildConfidentialInstance(t *testing.T, nc *v1alpha1.GCENodeClass) *compute
 		makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
 		"us-central1-a", "karpenter-confidential-test",
 		karpv1.CapacityTypeOnDemand,
-		nil, 0, "pods",
+		nil, 0, "pods", testLaunchImage(nc),
 	)
 	require.NoError(t, err)
 	return instance
@@ -3615,7 +3793,7 @@ func TestRenderDiskPropertiesBootDiskSwapDoesNotMutateNodeClass(t *testing.T) {
 	}
 	defaultBootDisk := &v1alpha1.Disk{SizeGiB: 100, Category: "pd-standard", Boot: true}
 
-	_, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, defaultBootDisk)
+	_, err := p.renderDiskProperties(amd64InstanceType(), spotOrOnDemandNodeClaim(), nodeClass, "us-central1-a", 0, defaultBootDisk, testLaunchImage(nodeClass).SourceImage)
 	require.NoError(t, err)
 
 	require.Equal(t, []v1alpha1.Disk{

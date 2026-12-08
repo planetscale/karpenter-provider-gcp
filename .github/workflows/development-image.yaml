@@ -4,12 +4,23 @@ on:
   push:
     branches: [ "main" ]
 
+# Deny by default; the job below grants only what it needs.
+permissions: {}
+
+concurrency:
+  # One publish per commit. Never cancel or replace a queued run: every main
+  # commit must get its sha-<commit> image tag.
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
 jobs:
   latest-image-build-publish:
     name: Publish image
+    if: github.repository == 'karpenter-gcp/karpenter-provider-gcp'
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: write # Push the development image to GHCR.
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -18,7 +29,7 @@ jobs:
 
       - name: Select Go toolchain
         id: go-toolchain
-        uses: actions/setup-go@v7.0.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -29,28 +40,16 @@ jobs:
           go-version: ${{ steps.go-toolchain.outputs.go-version }}
           cache-key-prefix: image-publish
           cache-dependency-path: '**/go.*'
-          save: ${{ github.repository == 'cloudpilot-ai/karpenter-provider-gcp' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save: ${{ github.repository == 'karpenter-gcp/karpenter-provider-gcp' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      - name: Config env
-        run: |
-          echo "AWS_ACCESS_KEY_ID=${{ secrets.AWS_AK }}" >> $GITHUB_ENV
-          echo "AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SK }}" >> $GITHUB_ENV
-          echo "AWS_DEFAULT_REGION=us-east-2" >> $GITHUB_ENV
-
-      - name: AWS CLI Init
-        uses: unfor19/install-aws-cli-action@1.0.8
-
-      - name: Config ECR
-        run: |
-          aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/cloudpilotai
-
+      # setup-ko authenticates to GHCR using GITHUB_TOKEN.
       - uses: ko-build/setup-ko@v0.10
 
       - name: Build and publish image
         run: |
-          export KO_DOCKER_REPO=public.ecr.aws/cloudpilotai/gcp/karpenter
-          ko build --bare github.com/cloudpilot-ai/karpenter-provider-gcp/cmd/controller \
-            --tags latest --sbom=spdx --sbom-dir "$RUNNER_TEMP/sboms"
+          export KO_DOCKER_REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          ko build --bare github.com/karpenter-gcp/karpenter-provider-gcp/cmd/controller \
+            --tags "main,sha-$GITHUB_SHA" --sbom=spdx --sbom-dir "$RUNNER_TEMP/sboms"
 
       - name: Retain SPDX SBOMs
         uses: actions/upload-artifact@v7.0.2

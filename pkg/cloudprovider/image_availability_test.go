@@ -44,10 +44,10 @@ import (
 	karpopts "sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/apis/v1alpha1"
-	gcpoptions "github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/operator/options"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/instance"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
+	gcpoptions "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/operator/options"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/instance"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
 )
 
 const (
@@ -342,7 +342,7 @@ func TestCreateWithPartialImages(t *testing.T) {
 		}
 		unavailable := unavailableofferings.NewUnavailableOfferings()
 		instanceProvider := instance.NewProvider("cluster", "us-central1", "us-central1", "test", "node@test", "", service,
-			reproGKE{}, nil, reproTypes{variants: catalog}, reproTemplate{}, reproVersion{}, unavailable)
+			reproGKE{}, nil, reproTypes{variants: catalog}, reproTemplate{}, reproBootstrap{}, unavailable)
 		provider := New(reproClient{nodeClass: class}, reproEvents{}, reproTypes{variants: catalog}, instanceProvider, nil)
 
 		ctx := karpopts.ToContext(context.Background(), &karpopts.Options{})

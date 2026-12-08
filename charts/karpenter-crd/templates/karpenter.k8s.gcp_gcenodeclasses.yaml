@@ -32,7 +32,9 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: GCENodeClass is the Schema for the GCENodeClass API
+        description: |-
+          GCENodeClass defines GCP-specific node configuration (image, disks, network, labels,
+          kubelet and metadata settings) applied to the GCE instances Karpenter launches.
         properties:
           apiVersion:
             description: |-
@@ -304,9 +306,11 @@ spec:
                     family:
                       description: |-
                         Family specifies the OS image family. Required when using Channel or Version.
-                        Valid values: ContainerOptimizedOS, Ubuntu2404, Ubuntu2204.
+                        Valid values: ContainerOptimizedOS, Ubuntu (with an optional OSVersion), and the deprecated
+                        Ubuntu2404 and Ubuntu2204, which are equivalent to Ubuntu with osVersion 24.04 and 22.04.
                       enum:
                       - ContainerOptimizedOS
+                      - Ubuntu
                       - Ubuntu2404
                       - Ubuntu2204
                       type: string
@@ -318,11 +322,25 @@ spec:
                       - message: '''id'' is improperly formatted, must match the format
                           ''id'''
                         rule: self.matches('^.*$')
+                    osVersion:
+                      description: |-
+                        OSVersion selects the Ubuntu release for family Ubuntu: a release such as "24.04", or
+                        "default" for the release GKE uses by default for the cluster's Kubernetes version. Omitting
+                        it for family Ubuntu means "default". It is not allowed for other families. A fixed release
+                        never changes on its own; "default" follows GKE and can change when the cluster is upgraded
+                        across a version GKE moved its default at, which drifts nodes to the new image. For cluster
+                        versions this Karpenter release has not verified, "default" uses GKE's current documented
+                        default (24.04) and logs a warning. GKE publishes each release only for some Kubernetes
+                        minors; an unavailable release fails image resolution instead of falling back to another
+                        release. Version still pins the image build within the release.
+                      maxLength: 7
+                      pattern: ^(default|[0-9]{2}\.[0-9]{2})$
+                      type: string
                     version:
                       description: |-
                         Version pins the image to a specific version or "latest".
                         For ContainerOptimizedOS: "latest" or "milestone.build.build.build" (e.g. "125.19216.104.126").
-                        For Ubuntu2404/Ubuntu2204: "latest" or "vYYYYMMDD" with an optional release letter (e.g. "v20260416", "v20251218a").
+                        For Ubuntu (and the deprecated Ubuntu2404/Ubuntu2204): "latest" or "vYYYYMMDD" with an optional release letter (e.g. "v20260416", "v20251218a").
                       maxLength: 32
                       type: string
                   type: object
@@ -351,9 +369,13 @@ spec:
                       an optional release letter (e.g. 'v20260416', 'v20251218a')
                     rule: '!has(self.version) || !has(self.family) || self.family
                       != ''Ubuntu2204'' || self.version == ''latest'' || self.version.matches(''^v[0-9]{8}[a-z]?$'')'
-                  - message: family 'Ubuntu' is not valid; use Ubuntu2404 for Ubuntu
-                      24.04 or Ubuntu2204 for Ubuntu 22.04
-                    rule: '!has(self.family) || self.family != ''Ubuntu'''
+                  - message: Ubuntu version must be 'latest' or 'vYYYYMMDD' with an
+                      optional release letter (e.g. 'v20260416', 'v20251218a')
+                    rule: '!has(self.version) || !has(self.family) || self.family
+                      != ''Ubuntu'' || self.version == ''latest'' || self.version.matches(''^v[0-9]{8}[a-z]?$'')'
+                  - message: osVersion is only supported for family Ubuntu
+                    rule: '!has(self.osVersion) || (has(self.family) && self.family
+                      == ''Ubuntu'')'
                 maxItems: 30
                 minItems: 1
                 type: array
@@ -383,6 +405,15 @@ spec:
                     description: CPUCFSQuota enables CPU CFS quota enforcement for
                       containers that specify CPU limits.
                     type: boolean
+                  cpuManagerPolicy:
+                    description: |-
+                      CPUManagerPolicy is the kubelet CPU manager policy. With static, containers
+                      of Guaranteed pods that request whole CPUs get exclusive cores.
+                      Default: none
+                    enum:
+                    - none
+                    - static
+                    type: string
                   evictionHard:
                     additionalProperties:
                       description: KubeletQuantity is a bounded kubelet resource quantity
@@ -489,8 +520,11 @@ spec:
                   maxPods:
                     description: |-
                       MaxPods is an override for the maximum number of pods that can run on
-                      a worker node instance.
+                      a worker node instance. It also sizes the node's pod alias IP range, as
+                      GKE max_pods_per_node does: up to 512 pods are supported on GKE Standard
+                      clusters, and values above 256 use a /22 range per node.
                     format: int32
+                    maximum: 512
                     minimum: 0
                     type: integer
                   memorySwap:
@@ -587,6 +621,13 @@ spec:
                     and must not exceed it
                   rule: '!has(self.shutdownGracePeriodCriticalPods) || (has(self.shutdownGracePeriod)
                     && duration(self.shutdownGracePeriodCriticalPods) <= duration(self.shutdownGracePeriod))'
+                - message: cpuManagerPolicy static requires a positive cpu in kubeReserved
+                    or systemReserved
+                  rule: '!has(self.cpuManagerPolicy) || self.cpuManagerPolicy != ''static''
+                    || !has(self.kubeReserved) || !(''cpu'' in self.kubeReserved)
+                    || quantity(self.kubeReserved[''cpu'']).isGreaterThan(quantity(''0''))
+                    || (has(self.systemReserved) && ''cpu'' in self.systemReserved
+                    && quantity(self.systemReserved[''cpu'']).isGreaterThan(quantity(''0'')))'
               labels:
                 additionalProperties:
                   type: string
@@ -711,8 +752,7 @@ spec:
                   Mirrors GKE NodeConfig.minCpuPlatform (Terraform node_config.min_cpu_platform).
                 type: string
               networkConfig:
-                description: NetworkConfig allows overriding per-interface network
-                  settings for provisioned nodes.
+                description: NetworkConfig configures networking for provisioned nodes.
                 properties:
                   additionalNetworkInterfaces:
                     description: |-
@@ -739,6 +779,11 @@ spec:
                       type: object
                     maxItems: 7
                     type: array
+                  canIpForward:
+                    description: |-
+                      CanIPForward enables Compute Engine IP forwarding on all VM interfaces.
+                      Defaults to false.
+                    type: boolean
                   enablePrivateNodes:
                     description: |-
                       EnablePrivateNodes controls whether provisioned nodes have internal IP addresses only
@@ -966,6 +1011,12 @@ spec:
                   description: Image contains resolved image selector values utilized
                     for node launch
                   properties:
+                    kubernetesVersion:
+                      description: |-
+                        KubernetesVersion is the GKE release selected with this image for new-node bootstrap.
+                        It is independent of the source node pool version and is not a drift trigger.
+                        Older controller status is refreshed before a new VM can use this image.
+                      type: string
                     requirements:
                       description: Requirements of the Image to be utilized on an
                         instance type

@@ -26,7 +26,7 @@ import (
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	karpcloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/apis/v1alpha1"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
 )
 
 // ptr returns a pointer to the given value (generic helper for tests).
@@ -189,6 +189,22 @@ func TestIsImageDrifted(t *testing.T) {
 		want      karpcloudprovider.DriftReason
 	}{
 		{
+			// GKE serves identical Ubuntu image names from two projects; moving the catalog to the
+			// new project must not roll nodes launched from the old one.
+			name: "no drift when an Ubuntu node runs the same image from the other Ubuntu project",
+			nodeClaim: claim("https://www.googleapis.com/compute/v1/projects/ubuntu-os-gke-cloud/global/images/ubuntu-gke-2404-1-36-amd64-v20261117",
+				map[string]string{corev1.LabelArchStable: "amd64"}),
+			nodeClass: class(imageWithRequirements("projects/gke-ubuntu-node-images/global/images/ubuntu-gke-2404-1-36-amd64-v20261117", cpuImageRequirements("amd64")...)),
+			want:      "",
+		},
+		{
+			name: "drift when an Ubuntu node runs an older build than the published one",
+			nodeClaim: claim("https://www.googleapis.com/compute/v1/projects/ubuntu-os-gke-cloud/global/images/ubuntu-gke-2404-1-36-amd64-v20261112",
+				map[string]string{corev1.LabelArchStable: "amd64"}),
+			nodeClass: class(imageWithRequirements("projects/gke-ubuntu-node-images/global/images/ubuntu-gke-2404-1-36-amd64-v20261117", cpuImageRequirements("amd64")...)),
+			want:      ImageDrift,
+		},
+		{
 			name:      "no drift when the node still runs a published image",
 			nodeClaim: claim(amd64Image, map[string]string{corev1.LabelArchStable: "amd64"}),
 			nodeClass: class(amd64CPUImage, arm64CPUImage),
@@ -316,6 +332,25 @@ func TestGVNICDisabledDrift(t *testing.T) {
 	}
 	claim := nodeClaim(class.Hash())
 	class.Spec.GVNIC.Enabled = false
+	class.Annotations = map[string]string{
+		v1alpha1.AnnotationGCENodeClassHash:        class.Hash(),
+		v1alpha1.AnnotationGCENodeClassHashVersion: v1alpha1.GCENodeClassHashVersion,
+	}
+
+	cp := &CloudProvider{}
+	require.Equal(t, NodeClassDrift, cp.areStaticFieldsDrifted(claim, class))
+}
+
+func TestCanIPForwardDrift(t *testing.T) {
+	t.Parallel()
+
+	class := &v1alpha1.GCENodeClass{
+		Spec: v1alpha1.GCENodeClassSpec{
+			NetworkConfig: &v1alpha1.NetworkConfig{EnablePrivateNodes: ptr(true)},
+		},
+	}
+	claim := nodeClaim(class.Hash())
+	class.Spec.NetworkConfig.CanIPForward = true
 	class.Annotations = map[string]string{
 		v1alpha1.AnnotationGCENodeClassHash:        class.Hash(),
 		v1alpha1.AnnotationGCENodeClassHashVersion: v1alpha1.GCENodeClassHashVersion,

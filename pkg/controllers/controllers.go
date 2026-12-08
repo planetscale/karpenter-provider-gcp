@@ -27,26 +27,28 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/events"
 
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/auth"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/controllers/csr"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/controllers/gcecustommachinetype"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/controllers/interruption"
-	nodeclaimgc "github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/controllers/nodeclaim/garbagecollection"
-	nodeclasshash "github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/controllers/nodeclass/hash"
-	nodeclassstatus "github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/controllers/nodeclass/status"
-	nodeclasstermination "github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/controllers/nodeclass/termination"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/controllers/nodepooltemplate"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/controllers/providers/instancetype"
-	controllerspricing "github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/controllers/providers/pricing"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/controllers/telemetry"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/operator/options"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/gke"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/imagefamily"
-	providerinstancetype "github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/instancetype"
-	providernodepooltemplate "github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/nodepooltemplate"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/pricing"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/subnet"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/auth"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/csr"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/gcecustommachinetype"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/interruption"
+	nodeclaimgc "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodeclaim/garbagecollection"
+	nodeclasshash "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodeclass/hash"
+	nodeclassstatus "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodeclass/status"
+	nodeclasstermination "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodeclass/termination"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodecreation"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodepooltemplate"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/providers/instancetype"
+	controllerspricing "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/providers/pricing"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/telemetry"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/operator/options"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/gke"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/imagefamily"
+	providerinstance "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/instance"
+	providerinstancetype "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/instancetype"
+	providernodepooltemplate "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/nodepooltemplate"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/pricing"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/subnet"
 )
 
 func NewController(
@@ -64,6 +66,7 @@ func NewController(
 	authOptions *auth.Credential,
 	gkeProvider gke.Provider,
 	subnetProvider subnet.Provider,
+	instanceProvider providerinstance.Provider,
 ) []controller.Controller {
 	controllers := []controller.Controller{
 		nodeclassstatus.NewController(kubeClient, imageProvider, gkeProvider, subnetProvider),
@@ -75,6 +78,7 @@ func NewController(
 		controllerspricing.NewController(pricingProvider),
 		nodeclaimgc.NewController(kubeClient, cloudProvider),
 		gcecustommachinetype.NewController(kubeClient, authOptions, gkeProvider),
+		nodecreation.NewController(kubeClient, gkeProvider, recorder, options.FromContext(ctx).ProjectID),
 	}
 
 	if options.FromContext(ctx).Interruption {
