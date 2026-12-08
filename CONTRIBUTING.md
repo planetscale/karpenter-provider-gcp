@@ -1,5 +1,36 @@
 # Contributing
 
+## Getting involved
+
+Read the [Code of Conduct](CODE_OF_CONDUCT.md). Use [GitHub Issues](https://github.com/karpenter-gcp/karpenter-provider-gcp/issues) for questions, reproducible bugs, and feature requests; choose the appropriate issue template. Report vulnerabilities privately using [SECURITY.md](SECURITY.md), not in an issue.
+
+Submit changes through a pull request using the PR template, and run the applicable checks in the Makefile before requesting review.
+
+## Go dependency licenses
+
+Only add dependencies that satisfy the [CNCF third-party license policy](https://github.com/cncf/foundation/blob/main/policies-guidance/allowed-third-party-license-policy.md) or have an applicable [existing blanket license exception](https://github.com/cncf/foundation/tree/main/license-exceptions). Review all policy conditions, including separation/unmodified use and upstream maturity, and preserve required notices; an allowed license name alone is not sufficient.
+
+The required **Dependency review** check uses GitHub's official action to reject dependency changes with detected non-allowlisted licenses across runtime, development and unknown scopes. It warns rather than fails when a license cannot be detected, so review those warnings before merging. It does not audit the unchanged dependency baseline.
+
+Run `make license-check` to check that baseline. This runs the pinned, unmodified `google/go-licenses` CLI against all root-module Go packages and their transitive imports, including tests, for Linux amd64 and arm64. It runs in `make ci` / the required **Lint and tests** check and rejects missing, unknown or non-allowlisted licenses. It scans downloaded module sources (`-mod=readonly`), not local vendored modifications, to avoid the scanner's [vendored-license attribution bug](https://github.com/google/go-licenses/issues/143).
+
+Do not globally allow MPL/GPL or suppress unknown licenses to make CI pass. For a blanket exception, verify the component, license and usage scope against the CNCF decision, then propose a narrowly documented check change. No license exceptions are currently configured. Keep the license lists in `Makefile` and `.github/workflows/security.yaml` synchronized when CNCF policy changes.
+
+These checks are not a complete legal audit. Unused module requirements, auxiliary tooling/data modules, other build tags/platforms, vendored modifications, non-Go dependencies and dependencies hidden inside assembly/C code require separate review.
+
+## Pull request commands
+
+[Prow GitHub Actions](https://github.com/cncf/prow-github-actions) handles commands in **new PR comments**, one per line. Commands in the PR description or edits to existing comments do not run.
+
+- Use `/kind bug` or `/kind cleanup` to classify a PR, and `/area docs` or `/area controller` to label its area. Available values are in [`.github/prow.yaml`](.github/prow.yaml); changed paths also add area labels automatically.
+- Use `/label security` for security-related work in addition to its kind and area. Remove it with `/remove-label security`.
+- An eligible reviewer in `OWNERS` uses `/lgtm`; an OWNERS approver uses `/approve`, including on their own PR for files they own. With `require_self_approval: false`, authors also implicitly approve files covered by their OWNERS entries. Authors cannot `/lgtm` their own PRs. Withdraw with `/lgtm cancel` or `/approve cancel`.
+- Prow approval does not bypass GitHub's code-owner or last-push review requirements, required checks, or merge permissions.
+- New commits need a fresh `/lgtm`. Approval persists, so `prow/lgtm` must be required alongside the existing checks and CODEOWNERS reviews.
+- Prow merges automatically once the PR has `approved`, an `lgtm` bound to the current commit, and GitHub reports all merge requirements satisfied. Commands, labels, reviews, and check/status events trigger evaluation; a job also retries every 15 minutes when GitHub delivers the schedule. Use `/hold` to pause merging and `/hold cancel` to resume.
+
+The organization automation App publishes Maintenance PRs and mirrors OWNERS approval as GitHub reviews. It cannot approve its own PRs; maintainers approve Maintenance PRs through GitHub Review. For fork PRs, use comment commands to update Prow approval because fork review events cannot access App credentials.
+
 ## Design Proposals
 
 For significant changes — architectural redesigns, new API fields, operator-visible behaviour changes, or multi-phase work — opening a proposal before writing code helps align on the approach early and produces a useful design record.
@@ -24,7 +55,7 @@ A proposal is **not required** for bug fixes, small flag additions, doc-only cha
 4. Iterate in review. When the approach is agreed by maintainers, update `Status` to `Implementable`.
 5. Implementation PRs reference the proposal via the "Related proposal" field in the PR template.
 
-Proposals are reviewed by project maintainers via GitHub PR review. Assign the PR for review or mention `@cloudpilot-ai/karpenter-gcp` when the proposal is ready for feedback.
+Proposals are reviewed by project maintainers via GitHub PR review. Assign the PR to a project maintainer for review when the proposal is ready for feedback.
 
 ### Status values
 
@@ -139,6 +170,18 @@ This guides breaks down into two parts
    ```
    make run
    ```
+
+### Fuzz tests
+
+Code that decodes or verifies bytes an untrusted party controls, such as the CSR request field and the proofs inside it, has native Go fuzz targets (`func FuzzXxx(f *testing.F)`) in a `fuzz_test.go` or `*_fuzz_test.go` file next to the code. What to fuzz, what a good target looks like and why are in [proposal 0017](proposals/0017-fuzzing.md); `pkg/controllers/csr/fuzz_test.go` is the pattern.
+
+`make ut-test` runs every seed as an ordinary unit test. `make fuzz` explores each target for `FUZZTIME` (15s by default; `FUZZTIME=0` skips) and runs in `make presubmit`; `make fuzz-targets` lists them. The `Fuzz` job in the CI workflow does the same on pull requests, starting from the seeds and the inputs committed under `testdata/fuzz`. To explore one target for longer locally:
+
+```bash
+go test ./pkg/controllers/csr -run '^$' -fuzz '^FuzzParseKubeletClientRequest$' -fuzztime 5m
+```
+
+When fuzzing finds a failure, Go prints the path of the failing input and writes it under `testdata/fuzz/<Target>/`. On a pull request, the `Fuzz` job keeps those files as the `fuzz-crashers` artifact for 7 days, if a crasher was written. Fix the bug and commit that file as a regression case. Workflow logs and artifacts on this public repository are publicly readable. A crasher in untrusted-input handling can be a vulnerability: if it is not yet fixed, do not amplify it in public issues or pull requests; handle it as `SECURITY.md` describes.
 
 ### End-to-end tests
 

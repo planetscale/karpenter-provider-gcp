@@ -1,8 +1,65 @@
 # Migration Guide
 
-> For a full list of changes per release, see [GitHub Releases](https://github.com/cloudpilot-ai/karpenter-provider-gcp/releases). This file documents only breaking changes and steps required when upgrading.
+> For a full list of changes per release, see [GitHub Releases](https://github.com/karpenter-gcp/karpenter-provider-gcp/releases). This file documents only breaking changes and steps required when upgrading.
 
 ## Unreleased
+
+### Default memory and CPU reservations follow the GKE 1.37.2+ formula
+
+New nodes whose selected bootstrap release is `1.37.2-gke.1325000` or later reserve memory as the lower of the earlier tiered reservation and `15 MiB × maxPods + BaseOverhead` (500 MiB on COS, 700 MiB on Ubuntu), and cap the CPU reservation at 1000m, matching GKE node pools. On a 16 GiB COS node with 110 pods the memory reservation falls from 2662 MiB to 2150 MiB, so nodes report more allocatable memory and workloads may pack onto fewer nodes. Existing nodes are unchanged until replaced. Node classes with the `Custom` image family keep the earlier formula.
+
+To keep the earlier values, set `spec.kubeletConfiguration.kubeReserved` `cpu` and `memory` explicitly. See [Default CPU and memory reservations](docs/examples/advanced.md#default-cpu-and-memory-reservations).
+
+### Karpenter creates the Node on GKE control plane node creation clusters
+
+On clusters with `nodeCreationConfig.nodeCreationMode = VIA_CONTROL_PLANE`, GKE does not create a `Node` for Karpenter VMs, so NodeClaims never registered. The controller now creates the `Node` for NodeClaims whose kubelet certificate it approved. The chart adds `create` to the `nodes` rule of the core ClusterRole; operators who manage that ClusterRole themselves must add it. `VIA_KUBELET` clusters see no change: Karpenter never creates a `Node` there. See [Node creation](docs/node-creation.md).
+
+### Core node bootstrap follows the selected release, not the source pool
+
+**Upgrade CRDs before the controller**, using the separate `karpenter-crd` release or the project's CRD upgrade procedure. Helm does not upgrade CRDs from the controller chart's `crds/` directory. The additive `status.images[].kubernetesVersion` field must be preserved by the schema; otherwise, new launches keep waiting for complete image status. Allow normal NodeClass reconciliation to refresh old rows. Existing VM adoption remains available during that refresh or an artifact outage.
+
+New COS nodes use the GKE release of their selected official image/channel. Ubuntu and opaque custom image IDs use an exact API-server version snapshot captured during image resolution, instead of the source pool's kubelet release. Image/date pins and explicit source-pool preference remain unchanged; custom images must support the captured release. The Ubuntu image-catalog migration for GKE1.36 is not included.
+
+Allow controller HTTPS access to `https://storage.googleapis.com/gke-release/kubernetes/release/` for scripts and checksum sidecars; nodes continue to need required archives unless matching preloads exist. Source URLs/hashes/scripts no longer select or override the core release. No new mirror setting is provided. Inherited installables/runtime policy remain unchanged under the accepted compatibility assumption; no matching-version source pool is created automatically.
+
+Existing nodes are not upgraded in place, and a release-only status change with the same image is not a new drift trigger. See [Bootstrap release](docs/image-selection.md#bootstrap-release).
+
+### `kubeletConfiguration.maxPods` is limited to 512
+
+`spec.kubeletConfiguration.maxPods` now accepts at most 512, GKE Standard's limit, and values from 257 to 512 get a `/22` Pod alias range per node instead of `/23`. Upgrade CRDs before the controller. A NodeClass with a larger value is rejected on its next update; lower it first. No other action is required: values up to 256 keep their ranges. A `/22` per node needs a Pod secondary range with room for it. See [Pod density](docs/examples/advanced.md#pod-density).
+
+### Ubuntu images follow the GKE 1.36 image project; `family: Ubuntu` takes `osVersion`
+
+On GKE 1.36 and later, Ubuntu images come from `gke-ubuntu-node-images` instead of `ubuntu-os-gke-cloud`; earlier minors are unchanged. Allow the new project in the controller's trusted-image-project policy and any VPC Service Controls perimeter. The move replaces no existing node: GKE uses the same image names in both projects.
+
+**Upgrade CRDs before the controller.** `imageSelectorTerms[].osVersion` selects the Ubuntu release for `family: Ubuntu` (`"22.04"`, `"24.04"`, `"26.04"`, or `default`, GKE's release for the cluster version; omitted means `default`) and is rejected for other families. `default` can change the release, and drift nodes, when a cluster upgrade crosses a version where GKE moves its default (1.32.1: 22.04 to 24.04).
+
+**Deprecation:** the families `Ubuntu2404` and `Ubuntu2204` are deprecated and will be removed in a future release, announced here first. They resolve exactly like `Ubuntu` with `osVersion: "24.04"`/`"22.04"`, so switching drifts no node; please switch now. Ubuntu 26.04 is available only through `family: Ubuntu`.
+
+```yaml
+# Before
+imageSelectorTerms:
+  - family: Ubuntu2404
+    version: latest
+
+# After
+imageSelectorTerms:
+  - family: Ubuntu
+    osVersion: "24.04"
+    version: latest
+```
+
+**Faster startup on 1.36+.** Karpenter prefers the per-patch image GKE boots its own Ubuntu pools with (components preloaded): nodes were Ready in about 80 seconds instead of 204. Its base build can be older than the newest plain build, so the first reconciliation can replace `latest` Ubuntu nodes once; use NodePool disruption budgets or pin `version: vYYYYMMDD`. The per-patch image is 12 GiB and GCE rejects a smaller boot disk, so raise an explicit Ubuntu boot disk of 10 or 11 GiB (`spec.disks[].sizeGiB`) to at least 12 before upgrading a cluster to 1.36+. See [Ubuntu per-patch images](docs/image-selection.md#ubuntu-per-patch-images).
+
+GKE publishes each Ubuntu release only for some minors, and Karpenter never substitutes another (November 2026: 22.04 through 1.31, 24.04 for 1.31–1.37, 26.04 for 1.37 and 1.38 alpha). A NodeClass whose release has no image for the cluster's minor reports `ImagesReady=False` / `ImageResolutionFailed`; change `osVersion` (nodes then drift) before upgrading the cluster. See [OS families](docs/image-selection.md#os-families).
+
+### Release distribution moves to GHCR OCI
+
+Controller images use `ghcr.io/karpenter-gcp/karpenter-provider-gcp:vX.Y.Z`. Helm charts use `oci://ghcr.io/karpenter-gcp/karpenter-provider-gcp/charts/karpenter` and `/karpenter-crd` with version `X.Y.Z`. Use Helm 3.8+ or Helm 4; replace indexed chart references in Helm automation and allow GHCR image pulls in registry policies. Keep existing release names, namespaces and configured values; upgrade CRDs before the controller. A pinned `controller.image.repository` still overrides the new default and must be updated explicitly.
+
+Use GHCR for all release versions, including backfilled historical releases; replace Pages chart-repository URLs in existing automation with the OCI references above. See the [installation guide](docs/getting-started/installation.md) for installation and verification, and the [upgrade guide](docs/getting-started/upgrading.md) for version selection.
+
+Development images use `ghcr.io/karpenter-gcp/karpenter-provider-gcp`, tagged `sha-<full-commit-sha>` and mutable `main`, alongside the `vX.Y.Z` release tags. Development builds do not publish `latest`. They are not supported production releases; prefer a verified digest rather than a mutable tag.
 
 ## v0.8.0
 
@@ -362,7 +419,7 @@ These are far broader than required. Create a minimal custom role instead:
 export PROJECT_ID=<your-project-id>
 export GSA_NAME=karpenter-gsa   # the name of your Karpenter controller GCP service account
 
-curl -fsSL https://raw.githubusercontent.com/cloudpilot-ai/karpenter-provider-gcp/main/deploy/iam/karpenter-controller-role.yaml \
+curl -fsSL https://raw.githubusercontent.com/karpenter-gcp/karpenter-provider-gcp/main/deploy/iam/karpenter-controller-role.yaml \
     -o karpenter-controller-role.yaml
 gcloud iam roles create karpenter_controller --project=$PROJECT_ID --file=karpenter-controller-role.yaml 2>/dev/null || \
 gcloud iam roles update karpenter_controller --project=$PROJECT_ID --file=karpenter-controller-role.yaml

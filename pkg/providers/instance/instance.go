@@ -47,24 +47,23 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/apis/v1alpha1"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/metadata"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/operator/options"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/disktype"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/gke"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/imagefamily"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/instancetype"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/nodepooltemplate"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/subnet"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/version"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/utils"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/utils/localssd"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/metadata"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/operator/options"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/bootstrap"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/disktype"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/gke"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/imagefamily"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/instancetype"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/nodepooltemplate"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/subnet"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils/localssd"
 )
 
 const (
 	maxInstanceTypes            = 20
-	maxNodeCIDR                 = 23
 	instanceCacheExpiration     = 15 * time.Second
 	zoneOperationPollInterval   = 1 * time.Second
 	defaultZoneOperationTimeout = 2 * time.Minute
@@ -106,7 +105,7 @@ type DefaultProvider struct {
 	subnetProvider           subnet.Provider
 	instanceTypeProvider     instancetype.Provider
 	nodePoolTemplateProvider nodepooltemplate.Provider
-	versionProvider          version.Provider
+	bootstrapProvider        bootstrap.Provider
 	unavailableOfferings     *unavailableofferings.UnavailableOfferings
 
 	// In current implementation, instanceID == InstanceName
@@ -127,7 +126,7 @@ func NewProvider(clusterName, clusterLocation, region, projectID, defaultService
 	subnetProvider subnet.Provider,
 	instanceTypeProvider instancetype.Provider,
 	nodePoolTemplateProvider nodepooltemplate.Provider,
-	versionProvider version.Provider,
+	bootstrapProvider bootstrap.Provider,
 	unavailableOfferings *unavailableofferings.UnavailableOfferings,
 ) Provider {
 	return &DefaultProvider{
@@ -135,7 +134,7 @@ func NewProvider(clusterName, clusterLocation, region, projectID, defaultService
 		subnetProvider:           subnetProvider,
 		instanceTypeProvider:     instanceTypeProvider,
 		nodePoolTemplateProvider: nodePoolTemplateProvider,
-		versionProvider:          versionProvider,
+		bootstrapProvider:        bootstrapProvider,
 		unavailableOfferings:     unavailableOfferings,
 		instanceCache:            cache.New(instanceCacheExpiration, instanceCacheExpiration),
 		clusterName:              clusterName,
@@ -329,6 +328,28 @@ func isResourceNotReadyError(err error) bool {
 	return false
 }
 
+// BootDiskTooSmallReason is the NodeClaim Launched condition reason when GCE rejects a boot disk
+// smaller than its image.
+const BootDiskTooSmallReason = "BootDiskTooSmall"
+
+// isBootDiskTooSmallError reports whether GCE rejected the boot disk because it is smaller than
+// the image: "Invalid value for field '...initializeParams.diskSizeGb': '11'. Requested disk size
+// cannot be smaller than the image size (12 GB)".
+func isBootDiskTooSmallError(err error) bool {
+	apiErr, ok := errors.AsType[*googleapi.Error](err)
+	return ok && strings.Contains(apiErr.Message, "diskSizeGb") && strings.Contains(apiErr.Message, "cannot be smaller than the image size")
+}
+
+// handleBootDiskTooSmallError turns that rejection into a non-retryable launch error with an
+// actionable reason: every other instance type and zone would fail the same way.
+func handleBootDiskTooSmallError(err error, retryable bool) (bool, error) {
+	if isBootDiskTooSmallError(err) {
+		return false, cloudprovider.NewCreateError(err, BootDiskTooSmallReason,
+			"The boot disk is smaller than the image; raise sizeGiB of the boot disk in the GCENodeClass spec.disks")
+	}
+	return retryable, err
+}
+
 func isIPSpaceExhausted(details insufficientCapacityDetails) bool {
 	return details.code == "IP_SPACE_EXHAUSTED_WITH_DETAILS" || details.code == "IP_SPACE_EXHAUSTED"
 }
@@ -459,6 +480,22 @@ func (p *DefaultProvider) adoptExistingInstance(ctx context.Context, existingIns
 	}
 }
 
+// launchedKubeLabels returns the kube-labels set a VM is launched with, read from
+// the instance Create just built. It reads that one metadata item only: the rest of
+// the metadata carries kube-env and is never retained. It is nil when the item is
+// absent.
+func launchedKubeLabels(inst *compute.Instance) map[string]string {
+	if inst.Metadata == nil {
+		return nil
+	}
+	for _, item := range inst.Metadata.Items {
+		if item != nil && item.Key == metadata.KubeLabelsKey {
+			return parseLabelString(lo.FromPtr(item.Value))
+		}
+	}
+	return nil
+}
+
 // Adopt looks up a VM from an earlier attempt without launching or resolving images.
 // A missing VM returns (nil, nil).
 func (p *DefaultProvider) Adopt(ctx context.Context, nodeClaim *karpv1.NodeClaim) (*Instance, error) {
@@ -485,15 +522,10 @@ func (p *DefaultProvider) Create(ctx context.Context, nodeClass *v1alpha1.GCENod
 		return existingInstance, nil
 	}
 
-	launchInstanceTypes, err := validateLaunchInstanceTypes(launchInstanceTypes, rejectedConfigurable)
+	// Earlier VMs must be adopted before current image availability can reject a new launch.
+	instanceTypes, err := resolveLaunchInstanceTypes(nodeClass, launchInstanceTypes, rejectedConfigurable)
 	if err != nil {
 		return nil, err
-	}
-	// Earlier VMs must be adopted before current image availability can reject a new launch.
-	instanceTypes = imagefamily.FilterInstanceTypes(nodeClass, launchInstanceTypes)
-	if len(instanceTypes) == 0 {
-		return nil, cloudprovider.NewInsufficientCapacityError(fmt.Errorf(
-			"no instance type is compatible with any image resolved for node class %s", nodeClass.Name))
 	}
 
 	instanceTypes = orderInstanceTypesByPrice(instanceTypes, requirements)
@@ -518,6 +550,19 @@ func (p *DefaultProvider) Create(ctx context.Context, nodeClass *v1alpha1.GCENod
 
 	joined := errors.Join(errs...)
 	return nil, fmt.Errorf("failed to create instance after trying all instance types: %w", joined)
+}
+
+func resolveLaunchInstanceTypes(nodeClass *v1alpha1.GCENodeClass, instanceTypes []*cloudprovider.InstanceType, rejectedConfigurable bool) ([]*cloudprovider.InstanceType, error) {
+	instanceTypes, err := validateLaunchInstanceTypes(instanceTypes, rejectedConfigurable)
+	if err != nil {
+		return nil, err
+	}
+	instanceTypes = imagefamily.FilterInstanceTypes(nodeClass, instanceTypes)
+	if len(instanceTypes) == 0 {
+		return nil, cloudprovider.NewInsufficientCapacityError(fmt.Errorf(
+			"no instance type is compatible with any image resolved for node class %s", nodeClass.Name))
+	}
+	return instanceTypes, nil
 }
 
 // fallBackToOnDemand retries with on-demand when every spot attempt failed for lack of capacity and
@@ -557,10 +602,10 @@ func (p *DefaultProvider) createWithCapacityType(ctx context.Context, nodeClass 
 			"zone", zone, "projectID", p.projectID, "region", p.region, "providerID", instance.Name, "providerID", instance.Name,
 			"Labels", instance.Labels, "Tags", instance.Tags, "Status", instance.Status)
 
-		return &Instance{
+		created := &Instance{
 			InstanceID: instance.Name,
 			Name:       instance.Name,
-			// Refer to https://github.com/cloudpilot-ai/karpenter-provider-gcp/pull/45#discussion_r2115586327
+			// Refer to https://github.com/karpenter-gcp/karpenter-provider-gcp/pull/45#discussion_r2115586327
 			// In this develop period, we are using a static instance type to avoid high cost of creating a new instance type for each node claim.
 			// Type:         instanceType.Name,
 			Type:         lastPathSegment(instance.MachineType),
@@ -572,7 +617,9 @@ func (p *DefaultProvider) createWithCapacityType(ctx context.Context, nodeClass 
 			Tags:         instance.Labels,
 			Labels:       instance.Labels,
 			Status:       InstanceStatusProvisioning,
-		}, nil, nil
+		}
+		created.KubeLabels = launchedKubeLabels(instance)
+		return created, nil, nil
 	}
 	return nil, errs, nil
 }
@@ -639,42 +686,30 @@ func (p *DefaultProvider) getOrCreateInstance(ctx context.Context, nodeClaim *ka
 		}
 	}
 
-	return p.createInstanceWithPodRanges(ctx, nodeClaim, nodeClass, instanceType, sourceMetadata, clusterConfig, zone, instanceName, capacityType, mt, ssdCount, freeIPs)
+	launch, err := p.resolveLaunchImage(ctx, nodeClass, instanceType)
+	if err != nil {
+		return nil, "", false, err
+	}
+	return p.createInstanceWithPodRanges(ctx, nodeClaim, nodeClass, instanceType, sourceMetadata, clusterConfig, zone, instanceName, capacityType, mt, ssdCount, freeIPs, launch)
 }
 
-func (p *DefaultProvider) createInstanceWithPodRanges(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass, instanceType *cloudprovider.InstanceType, sourceMetadata *compute.Metadata, clusterConfig *container.Cluster, zone, instanceName, capacityType string, mt *computepb.MachineType, ssdCount int, freeIPs map[string]int64) (*compute.Instance, string, bool, error) {
+func (p *DefaultProvider) createInstanceWithPodRanges(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass, instanceType *cloudprovider.InstanceType, sourceMetadata *compute.Metadata, clusterConfig *container.Cluster, zone, instanceName, capacityType string, mt *computepb.MachineType, ssdCount int, freeIPs map[string]int64, launch launchImage) (*compute.Instance, string, bool, error) {
 	rangeNames := rankPodRangeNames(resolvedPodRangeNames(nodeClass, clusterConfig), freeIPs)
 	discoveredRanges := len(nodeClass.PodSubnetRangeNames()) == 0
 	for i, rangeName := range rangeNames {
-		instance, err := p.buildInstance(ctx, nodeClaim, nodeClass, instanceType, sourceMetadata, clusterConfig, zone, instanceName, capacityType, mt, ssdCount, rangeName)
+		instance, err := p.buildInstance(ctx, nodeClaim, nodeClass, instanceType, sourceMetadata, clusterConfig, zone, instanceName, capacityType, mt, ssdCount, rangeName, launch)
 		if err != nil {
 			return nil, "", false, fmt.Errorf("building instance %s: %w", instanceName, err)
 		}
 
-		var details insufficientCapacityDetails
-		var insufficient, rejected bool
-		failureMessage := "failed to create instance"
-		op, err := p.computeService.Instances.Insert(p.projectID, zone, instance).Context(ctx).Do()
-		if err != nil {
-			details, insufficient = extractInsertInsufficientCapacityDetails(err)
-			rejected = isRejectedPodRange(err, rangeName)
-		} else {
-			err = p.waitOperationDone(ctx, zone, op.Name)
-			failureMessage = "failed to wait for operation to be done"
-			if capacityErr, ok := errors.AsType[*insufficientCapacityError](err); ok {
-				details, insufficient = capacityErr.details, true
-			}
-		}
+		result, err := p.insertInstance(ctx, zone, rangeName, instance)
 		if err == nil {
 			return instance, zone, false, nil
 		}
-		if insufficient && isQuotaExceeded(details) && quotaExceededTTL(ctx) == 0 {
-			insufficient = false
-		}
 
-		exhausted := isIPSpaceExhausted(details)
-		if exhausted || rejected {
-			p.invalidatePodRangeCaches(instance, discoveredRanges, rejected)
+		exhausted := isIPSpaceExhausted(result.details)
+		if exhausted || result.rejectedPodRange {
+			p.invalidatePodRangeCaches(instance, discoveredRanges, result.rejectedPodRange)
 		}
 		if exhausted && i < len(rangeNames)-1 {
 			log.FromContext(ctx).Info("pod range IP space exhausted, trying next range",
@@ -684,19 +719,46 @@ func (p *DefaultProvider) createInstanceWithPodRanges(ctx context.Context, nodeC
 
 		retryable := true
 		switch {
-		case insufficient && isQuotaExceeded(details):
-			err = p.markQuotaExceeded(ctx, instanceType, zone, capacityType, details)
-		case insufficient:
-			err = p.markInsufficientCapacity(ctx, instanceType.Name, zone, capacityType, details)
+		case result.insufficientCapacity && isQuotaExceeded(result.details):
+			err = p.markQuotaExceeded(ctx, instanceType, zone, capacityType, result.details)
+		case result.insufficientCapacity:
+			err = p.markInsufficientCapacity(ctx, instanceType.Name, zone, capacityType, result.details)
 			// Other instance types share the subnet, so stop once all ranges are exhausted.
 			retryable = !exhausted
 		}
-		log.FromContext(ctx).Error(err, failureMessage, "instanceType", instanceType.Name, "zone", zone)
+		log.FromContext(ctx).Error(err, result.failureMessage, "instanceType", instanceType.Name, "zone", zone)
 		retryable, err = handleResourceNotReadyError(err, retryable)
+		retryable, err = handleBootDiskTooSmallError(err, retryable)
 		return nil, "", retryable, err
 	}
 
 	return nil, "", true, fmt.Errorf("no pod secondary ranges available")
+}
+
+type instanceInsertResult struct {
+	details              insufficientCapacityDetails
+	insufficientCapacity bool
+	rejectedPodRange     bool
+	failureMessage       string
+}
+
+func (p *DefaultProvider) insertInstance(ctx context.Context, zone, rangeName string, instance *compute.Instance) (instanceInsertResult, error) {
+	result := instanceInsertResult{failureMessage: "failed to create instance"}
+	op, err := p.computeService.Instances.Insert(p.projectID, zone, instance).Context(ctx).Do()
+	if err != nil {
+		result.details, result.insufficientCapacity = extractInsertInsufficientCapacityDetails(err)
+		result.rejectedPodRange = isRejectedPodRange(err, rangeName)
+	} else {
+		err = p.waitOperationDone(ctx, zone, op.Name)
+		result.failureMessage = "failed to wait for operation to be done"
+		if capacityErr, ok := errors.AsType[*insufficientCapacityError](err); ok {
+			result.details, result.insufficientCapacity = capacityErr.details, true
+		}
+	}
+	if result.insufficientCapacity && isQuotaExceeded(result.details) && quotaExceededTTL(ctx) == 0 {
+		result.insufficientCapacity = false
+	}
+	return result, err
 }
 
 func handleResourceNotReadyError(err error, retryable bool) (bool, error) {
@@ -924,7 +986,7 @@ func (p *DefaultProvider) selectZone(ctx context.Context, nodeClaim *karpv1.Node
 }
 
 func (p *DefaultProvider) renderDiskProperties(instanceType *cloudprovider.InstanceType,
-	nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass, zone string, ssdCount int, defaultBootDisk *v1alpha1.Disk,
+	nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass, zone string, ssdCount int, defaultBootDisk *v1alpha1.Disk, sourceImage string,
 ) ([]*compute.AttachedDisk, error) {
 	// Boot-disk swap needs a disk the provider sizes itself when the node class
 	// configures none, so render that disk alongside the configured ones.
@@ -971,7 +1033,7 @@ func (p *DefaultProvider) renderDiskProperties(instanceType *cloudprovider.Insta
 			attachedDisk.InitializeParams.Architecture = imagefamily.OSArchitectureARM
 		}
 
-		if err := setDiskSource(attachedDisk, disk, nodeClass, instanceType); err != nil {
+		if err := setDiskSource(attachedDisk, disk, sourceImage); err != nil {
 			return nil, err
 		}
 
@@ -993,14 +1055,13 @@ func (p *DefaultProvider) renderDiskProperties(instanceType *cloudprovider.Insta
 // setDiskSource sets the image and device name of one attached disk: the node
 // image on the boot disk, the cache image on a secondary boot disk, and the
 // configured device name on a blank data disk.
-func setDiskSource(attachedDisk *compute.AttachedDisk, disk v1alpha1.Disk, nodeClass *v1alpha1.GCENodeClass, instanceType *cloudprovider.InstanceType) error {
+func setDiskSource(attachedDisk *compute.AttachedDisk, disk v1alpha1.Disk, sourceImage string) error {
 	switch {
 	case disk.Boot:
-		targetImage, found := imagefamily.FindImage(nodeClass.Status.Images, instanceType.Requirements)
-		if !found {
-			return fmt.Errorf("no target image found for node class %s", nodeClass.Name)
+		if sourceImage == "" {
+			return fmt.Errorf("no target image provided for boot disk")
 		}
-		attachedDisk.InitializeParams.SourceImage = targetImage.SourceImage
+		attachedDisk.InitializeParams.SourceImage = sourceImage
 	case disk.DeviceName != "":
 		// The CRD allows deviceName only on a data disk, which has no source image.
 		attachedDisk.DeviceName = disk.DeviceName
@@ -1036,20 +1097,20 @@ func (p *DefaultProvider) scratchDisk(zone string) *compute.AttachedDisk {
 
 // launchDisks resolves the boot disk and the boot-disk swap file for the
 // candidate machine, then renders every disk the instance attaches.
-func (p *DefaultProvider) launchDisks(nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass, instanceType *cloudprovider.InstanceType, zone string, mt *computepb.MachineType, ssdCount int) ([]*compute.AttachedDisk, instancetype.BootDiskSwap, error) {
+func (p *DefaultProvider) launchDisks(nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass, instanceType *cloudprovider.InstanceType, zone string, mt *computepb.MachineType, ssdCount int, sourceImage string) ([]*compute.AttachedDisk, instancetype.BootDiskSwap, error) {
 	bootDiskSwap, err := instancetype.ResolveBootDiskSwap(nodeClass, instanceType.Name, int64(mt.GetMemoryMb()))
 	if err != nil {
 		return nil, instancetype.BootDiskSwap{}, fmt.Errorf("resolving boot-disk swap: %w", err)
 	}
-	attachedDisks, err := p.renderDiskProperties(instanceType, nodeClaim, nodeClass, zone, ssdCount, bootDiskSwap.DefaultBootDisk)
+	attachedDisks, err := p.renderDiskProperties(instanceType, nodeClaim, nodeClass, zone, ssdCount, bootDiskSwap.DefaultBootDisk, sourceImage)
 	if err != nil {
 		return nil, instancetype.BootDiskSwap{}, fmt.Errorf("rendering disk properties: %w", err)
 	}
 	return attachedDisks, bootDiskSwap, nil
 }
 
-func (p *DefaultProvider) buildInstance(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass, instanceType *cloudprovider.InstanceType, sourceMetadata *compute.Metadata, clusterConfig *container.Cluster, zone, instanceName, capacityType string, mt *computepb.MachineType, ssdCount int, podRange string) (*compute.Instance, error) {
-	attachedDisks, bootDiskSwap, err := p.launchDisks(nodeClaim, nodeClass, instanceType, zone, mt, ssdCount)
+func (p *DefaultProvider) buildInstance(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass, instanceType *cloudprovider.InstanceType, sourceMetadata *compute.Metadata, clusterConfig *container.Cluster, zone, instanceName, capacityType string, mt *computepb.MachineType, ssdCount int, podRange string, launch launchImage) (*compute.Instance, error) {
+	attachedDisks, bootDiskSwap, err := p.launchDisks(nodeClaim, nodeClass, instanceType, zone, mt, ssdCount, launch.SourceImage)
 	if err != nil {
 		return nil, err
 	}
@@ -1057,7 +1118,7 @@ func (p *DefaultProvider) buildInstance(ctx context.Context, nodeClaim *karpv1.N
 	isGPUInstance := instanceTypeHasGPU(instanceType)
 
 	// Setup metadata
-	instanceMetadata, err := p.setupInstanceMetadata(ctx, sourceMetadata, nodeClass, instanceType, nodeClaim, zone, capacityType, isGPUInstance, ssdCount, bootDiskSwap.SwapGiB)
+	instanceMetadata, err := p.setupInstanceMetadata(ctx, sourceMetadata, nodeClass, instanceType, nodeClaim, zone, capacityType, isGPUInstance, ssdCount, bootDiskSwap.SwapGiB, launch.Bootstrap)
 	if err != nil {
 		return nil, fmt.Errorf("setting up instance metadata: %w", err)
 	}
@@ -1091,6 +1152,9 @@ func (p *DefaultProvider) buildInstance(ctx context.Context, nodeClaim *karpv1.N
 		Scheduling:        setupScheduling(capacityType, nodeClass),
 		Tags:              buildInstanceTags(p.clusterName, clusterConfig.Id, nodeClass.Spec.NetworkTags),
 	}
+	if nodeClass.Spec.NetworkConfig != nil {
+		instance.CanIpForward = nodeClass.Spec.NetworkConfig.CanIPForward
+	}
 	if len(nodeClass.Spec.ResourceManagerTags) > 0 {
 		instance.Params = &compute.InstanceParams{
 			ResourceManagerTags: lo.MapValues(nodeClass.Spec.ResourceManagerTags, func(v v1alpha1.ResourceManagerTagValue, _ string) string {
@@ -1099,23 +1163,7 @@ func (p *DefaultProvider) buildInstance(ctx context.Context, nodeClaim *karpv1.N
 		}
 	}
 
-	// Configure Shielded VM options
-	if nodeClass.Spec.ShieldedInstanceConfig != nil {
-		sic := nodeClass.Spec.ShieldedInstanceConfig
-		instance.ShieldedInstanceConfig = &compute.ShieldedInstanceConfig{}
-		if sic.EnableSecureBoot != nil {
-			instance.ShieldedInstanceConfig.EnableSecureBoot = *sic.EnableSecureBoot
-			instance.ShieldedInstanceConfig.ForceSendFields = append(instance.ShieldedInstanceConfig.ForceSendFields, "EnableSecureBoot")
-		}
-		if sic.EnableVtpm != nil {
-			instance.ShieldedInstanceConfig.EnableVtpm = *sic.EnableVtpm
-			instance.ShieldedInstanceConfig.ForceSendFields = append(instance.ShieldedInstanceConfig.ForceSendFields, "EnableVtpm")
-		}
-		if sic.EnableIntegrityMonitoring != nil {
-			instance.ShieldedInstanceConfig.EnableIntegrityMonitoring = *sic.EnableIntegrityMonitoring
-			instance.ShieldedInstanceConfig.ForceSendFields = append(instance.ShieldedInstanceConfig.ForceSendFields, "EnableIntegrityMonitoring")
-		}
-	}
+	instance.ShieldedInstanceConfig = setupShieldedInstanceConfig(nodeClass.Spec.ShieldedInstanceConfig)
 
 	// Configure capacity provision
 	p.configureInstanceCapacityProvision(instance, capacityType)
@@ -1132,6 +1180,26 @@ func (p *DefaultProvider) buildInstance(ctx context.Context, nodeClaim *karpv1.N
 	p.setupInstanceLabels(instance, nodeClaim, nodeClass, clusterConfig.Id, ssdCount)
 
 	return instance, nil
+}
+
+func setupShieldedInstanceConfig(config *v1alpha1.ShieldedInstanceConfig) *compute.ShieldedInstanceConfig {
+	if config == nil {
+		return nil
+	}
+	shielded := &compute.ShieldedInstanceConfig{}
+	if config.EnableSecureBoot != nil {
+		shielded.EnableSecureBoot = *config.EnableSecureBoot
+		shielded.ForceSendFields = append(shielded.ForceSendFields, "EnableSecureBoot")
+	}
+	if config.EnableVtpm != nil {
+		shielded.EnableVtpm = *config.EnableVtpm
+		shielded.ForceSendFields = append(shielded.ForceSendFields, "EnableVtpm")
+	}
+	if config.EnableIntegrityMonitoring != nil {
+		shielded.EnableIntegrityMonitoring = *config.EnableIntegrityMonitoring
+		shielded.ForceSendFields = append(shielded.ForceSendFields, "EnableIntegrityMonitoring")
+	}
+	return shielded
 }
 
 func (p *DefaultProvider) setupNetworkInterfaces(cluster *container.Cluster, nodeClass *v1alpha1.GCENodeClass) []*compute.NetworkInterface {
@@ -1217,6 +1285,9 @@ func buildAdditionalInterfaces(clusterNetwork string, overrides []v1alpha1.Addit
 
 // podCIDRRange returns the /N alias IP range size for the given maxPods count,
 // following https://cloud.google.com/kubernetes-engine/docs/how-to/flexible-pod-cidr
+// (the block holds at least twice maxPods addresses). GKE supports at most 512
+// pods per node, which the CRD enforces; larger values fall back to the /22 that
+// 512 uses.
 func podCIDRRange(maxPods int32) int32 {
 	switch {
 	case maxPods <= 8:
@@ -1229,13 +1300,15 @@ func podCIDRRange(maxPods int32) int32 {
 		return 25
 	case maxPods <= 128:
 		return 24
+	case maxPods <= 256:
+		return 23
 	default:
-		return int32(maxNodeCIDR)
+		return 22
 	}
 }
 
 // setupInstanceMetadata configures all metadata-related settings for the instance.
-func (p *DefaultProvider) setupInstanceMetadata(ctx context.Context, sourceMetadata *compute.Metadata, nodeClass *v1alpha1.GCENodeClass, instanceType *cloudprovider.InstanceType, nodeClaim *karpv1.NodeClaim, zone string, capacityType string, isGPUInstance bool, ssdCount int, swapGiB int64) (*metadata.InstanceMetadata, error) {
+func (p *DefaultProvider) setupInstanceMetadata(ctx context.Context, sourceMetadata *compute.Metadata, nodeClass *v1alpha1.GCENodeClass, instanceType *cloudprovider.InstanceType, nodeClaim *karpv1.NodeClaim, zone string, capacityType string, isGPUInstance bool, ssdCount int, swapGiB int64, release metadata.BootstrapRelease) (*metadata.InstanceMetadata, error) {
 	target, err := metadata.FromSourceTemplate(sourceMetadata)
 	if err != nil {
 		return nil, err
@@ -1243,6 +1316,7 @@ func (p *DefaultProvider) setupInstanceMetadata(ctx context.Context, sourceMetad
 	if err := validateSourceKubeEnv(target); err != nil {
 		return nil, err
 	}
+	target.SetBootstrapRelease(release)
 	if err := validateBootDiskSwapNodeClass(nodeClass); err != nil {
 		return nil, err
 	}
@@ -1264,9 +1338,6 @@ func (p *DefaultProvider) setupInstanceMetadata(ctx context.Context, sourceMetad
 		applyBootDiskSwapKubeletDefaults(config, nodeClass)
 		applyBootDiskSwapReservation(config, instanceType, swapGiB)
 	})
-	if err := p.patchKubeEnvServerBinaryForArch(ctx, target, instanceType); err != nil {
-		return nil, err
-	}
 	p.buildTargetMetadata(ctx, target, sourceMetadata, nodeClass, instanceType, nodeClaim, provisioningModel, isGPUInstance)
 	patchLocalSSDMetadata(target, nodeClass, ssdCount)
 
@@ -1367,20 +1438,6 @@ func instanceFamily(instanceType *cloudprovider.InstanceType) string {
 	return ""
 }
 
-// resolveGKEVersion returns the GKE release version string from the version provider,
-// or empty string on error (caller falls back to URL-based version detection).
-func (p *DefaultProvider) resolveGKEVersion(ctx context.Context) string {
-	if p.versionProvider == nil {
-		return ""
-	}
-	v, err := p.versionProvider.Get(ctx)
-	if err != nil {
-		log.FromContext(ctx).Error(err, "failed to get GKE version for arch patching; falling back to URL parsing")
-		return ""
-	}
-	return v
-}
-
 func inheritedReadinessLabels(sourceMetadata *compute.Metadata) (map[string]string, map[string]string) {
 	values := map[string]string{}
 	if sourceMetadata != nil {
@@ -1478,10 +1535,15 @@ func gpuInstanceMetadata(nodeClass *v1alpha1.GCENodeClass, instanceType *cloudpr
 		labels[v1alpha1.LabelGKEMaxSharedClientsPerGPU] = fmt.Sprintf("%d", sharing.MaxSharedClientsPerGPU)
 	}
 
+	return labels, gpuTaints(nodeClass)
+}
+
+// gpuTaints returns the taints a GPU node carries at launch.
+func gpuTaints(nodeClass *v1alpha1.GCENodeClass) []corev1.Taint {
 	if nodeClass.Spec.AutoGPUTaint {
-		return labels, []corev1.Taint{{Key: "nvidia.com/gpu", Value: "present", Effect: corev1.TaintEffectNoSchedule}}
+		return []corev1.Taint{{Key: "nvidia.com/gpu", Value: "present", Effect: corev1.TaintEffectNoSchedule}}
 	}
-	return labels, nil
+	return nil
 }
 
 // setupServiceAccounts configures service accounts for the instance.
@@ -1553,12 +1615,14 @@ func (p *DefaultProvider) configureInstanceCapacityProvision(instance *compute.I
 	}
 }
 
-// GCE requires z3 and z4d instances above their bundled SSD limits to terminate on maintenance.
+// GCE requires storage-optimized instances above their bundled SSD limits to terminate on maintenance.
 // MachineType does not report these thresholds, so the provider uses the documented limits below.
 // https://cloud.google.com/compute/docs/storage-optimized-machines#maintenance_experience_for_z4d_instances
 const (
 	z3HighSsdGiBThreshold  = 18 * 1024
 	z4dHighSsdGiBThreshold = 42000
+	// https://cloud.google.com/compute/docs/storage-optimized-machines#maintenance_experience_for_z4m_instances
+	z4mHighSsdGiBThreshold = 42000
 )
 
 // onHostMaintenancePolicy returns TERMINATE for shapes that GCE cannot live-migrate.
@@ -1582,6 +1646,8 @@ func onHostMaintenancePolicy(instanceType *cloudprovider.InstanceType, capacityT
 		threshold = z3HighSsdGiBThreshold
 	case strings.HasPrefix(instanceType.Name, "z4d-"):
 		threshold = z4dHighSsdGiBThreshold
+	case strings.HasPrefix(instanceType.Name, "z4m-"):
+		threshold = z4mHighSsdGiBThreshold
 	default:
 		return ""
 	}

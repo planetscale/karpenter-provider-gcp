@@ -9,7 +9,6 @@ CLUSTER_ENDPOINT ?= $(shell kubectl config view --minify -o jsonpath='{.clusters
 # CR for local builds of Karpenter
 KARPENTER_NAMESPACE ?= karpenter-system
 KARPENTER_VERSION ?= $(shell git tag --sort=committerdate | tail -1 | cut -d"v" -f2)
-# KO_DOCKER_REPO ?= ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com/dev
 KO_DOCKER_REPO ?= ko.local
 KOCACHE ?= ~/.ko
 
@@ -28,8 +27,8 @@ PDCSI_NODE_LABELER_CONFIGMAP = deploy/kubernetes/overlays/node-labeler/configmap
 help: ## Display help
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z_0-9-]+:.*?##/ { printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
 
-presubmit: toolchain verify ci vulncheck ## Run all steps in the developer loop
-ci: verify-codegen verify-deadcode chart-lint verify-crds ut-test docs-lint ## Steps run in CI (toolchain and lint handled by dedicated workflow steps)
+presubmit: toolchain verify ci fuzz vulncheck ## Run all steps in the developer loop
+ci: license-check verify-codegen verify-deadcode chart-lint verify-crds ut-test docs-lint ## Steps run in CI (toolchain and lint handled by dedicated workflow steps)
 
 toolchain: ## Install developer toolchain
 	cd hack/tools && go install tool
@@ -42,7 +41,6 @@ run: ## Run Karpenter controller binary against your local cluster
 		CLUSTER_NAME=${CLUSTER_NAME} \
 		PROJECT_ID=${PROJECT_ID} \
 		CLUSTER_LOCATION=${REGION} \
-		INTERRUPTION_QUEUE=${CLUSTER_NAME} \
 		FEATURE_GATES="SpotToSpotConsolidation=true,NodeOverlay=true" \
 		go run ./cmd/controller/main.go
 
@@ -50,6 +48,7 @@ update: tidy download ## Update go files header, CRD and generated code
 	$(MAKE) update-pdcsi-compatibility
 	hack/boilerplate.sh
 	hack/update-generated.sh
+	go run ./hack/artifacthub
 	hack/docs-generate.sh
 	helm-docs -c charts/karpenter
 	helm-docs -c charts/karpenter-crd
@@ -89,7 +88,7 @@ docs-fix: ## Auto-fix docs markdown formatting
 	mdox fmt $(DOCS_FILES)
 
 image: ## Build the Karpenter controller images using ko build
-	$(eval CONTROLLER_IMG=$(shell $(WITH_GOFLAGS) KOCACHE=$(KOCACHE) KO_DOCKER_REPO="$(KO_DOCKER_REPO)" ko build --bare github.com/cloudpilot-ai/karpenter-provider-gcp/cmd/controller))
+	$(eval CONTROLLER_IMG=$(shell $(WITH_GOFLAGS) KOCACHE=$(KOCACHE) KO_DOCKER_REPO="$(KO_DOCKER_REPO)" ko build --bare github.com/karpenter-gcp/karpenter-provider-gcp/cmd/controller))
 	$(eval IMG_REPOSITORY=$(shell echo $(CONTROLLER_IMG) | cut -d "@" -f 1 | cut -d ":" -f 1))
 	$(eval IMG_TAG=$(shell echo $(CONTROLLER_IMG) | cut -d "@" -f 1 | cut -d ":" -f 2 -s))
 
@@ -112,9 +111,48 @@ VULNCHECK_FLAGS ?=
 vulncheck: ## Check reachable controller and unit-test vulnerabilities
 	@$(GOVULNCHECK) -test $(VULNCHECK_FLAGS) ./cmd/controller/... ./pkg/...
 
+# CNCF license names; keep in sync with allow-licenses in .github/workflows/security.yaml,
+# except the Google patent license LicenseRef there, which go-licenses never reports.
+# Other conditions still require review: https://github.com/cncf/foundation/blob/main/policies-guidance/allowed-third-party-license-policy.md
+CNCF_ALLOWED_LICENSES := Apache-2.0,0BSD,BSD-2-Clause,BSD-2-Clause-FreeBSD,BSD-3-Clause,MIT,MIT-0,ISC,OpenSSL,OpenSSL-standalone,PSF-2.0,Python-2.0,Python-2.0.1,PostgreSQL,SSLeay-standalone,UPL-1.0,X11,Zlib
+
+license-check: ## Check root-module Go dependency licenses using upstream module sources
+	@set -eu; \
+	tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	GOBIN="$$tmpdir" GOOS= GOARCH= GOFLAGS= go install github.com/google/go-licenses/v2@v2.0.1; \
+	for arch in amd64 arm64; do \
+		echo "Checking Go dependency licenses (linux/$$arch)"; \
+		GOOS=linux GOARCH=$$arch CGO_ENABLED=0 GOFLAGS=-mod=readonly "$$tmpdir/go-licenses" check \
+			--include_tests --allowed_licenses=$(CNCF_ALLOWED_LICENSES) ./...; \
+	done
+
 ut-test: ## Run unit tests
 	go test -race ./pkg/... \
 		-cover -coverprofile=coverage.out -outputdir=.
+
+# Time to explore each fuzz target. `go test` already runs every seed as a unit test;
+# this is the exploration pass. Use FUZZTIME=0 to skip it. It is exported so recipes
+# read it as a shell variable: a value is never spliced into shell syntax.
+FUZZTIME ?= 15s
+export FUZZTIME
+
+fuzz-targets: ## List the Go fuzz targets under pkg/ as "<package dir> <target>"
+	@grep -rHo --include='*_test.go' '^func Fuzz[A-Za-z0-9_]*' pkg | sed -E 's|/[^/:]+:func | |' | sort -u
+
+# Go runs one fuzz target per package per invocation, so each gets its own `go test`.
+# Every target runs even if an earlier one fails, so one run reports all crashers.
+fuzz: ## Explore every Go fuzz target under pkg/ for FUZZTIME each (FUZZTIME=0 skips)
+	@if [ "$$FUZZTIME" = "0" ]; then echo "Fuzzing skipped (FUZZTIME=0)"; exit 0; fi; \
+	list=$$(mktemp); trap 'rm -f "$$list"' EXIT; \
+	$(MAKE) --no-print-directory fuzz-targets > "$$list"; \
+	if [ ! -s "$$list" ]; then echo "No Go fuzz targets found under pkg/" >&2; exit 1; fi; \
+	status=0; \
+	while read -r dir target; do \
+		echo "==> fuzzing $$dir $$target for $$FUZZTIME"; \
+		go test "./$$dir" -run '^$$' -fuzz "^$$target\$$" -fuzztime "$$FUZZTIME" || status=1; \
+	done < "$$list"; \
+	exit $$status
 
 # E2E configuration — names are derived from E2E_PREFIX to stay consistent
 # between the setup script and the test binary.
@@ -240,7 +278,7 @@ codegen: ## Auto generate files based on GCP APIs
 crds: ## Apply CRDs
 	kubectl apply -f charts/karpenter/crds/
 
-.PHONY: help presubmit ci run vulncheck ut-test require-project-id e2e-setup e2e-tests e2e-test e2e-teardown e2e-check-clean e2e-deploy e2e-clean-env coverage update update-pdcsi-compatibility update-pricing verify-codegen verify verify-crds verify-deadcode image apply delete toolchain tidy download docs-lint docs-fix
+.PHONY: help presubmit ci run vulncheck license-check ut-test fuzz fuzz-targets require-project-id e2e-setup e2e-tests e2e-test e2e-teardown e2e-check-clean e2e-deploy e2e-clean-env coverage update update-pdcsi-compatibility update-pricing verify-codegen verify verify-crds verify-deadcode image apply delete toolchain tidy download docs-lint docs-fix
 
 define newline
 

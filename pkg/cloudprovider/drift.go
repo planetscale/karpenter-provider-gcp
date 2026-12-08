@@ -16,7 +16,6 @@ package cloudprovider
 
 import (
 	"context"
-	"strings"
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
@@ -25,8 +24,8 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/apis/v1alpha1"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/imagefamily"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/imagefamily"
 )
 
 const (
@@ -50,7 +49,7 @@ func (c *CloudProvider) isNodeClassDrifted(ctx context.Context, nodeClaim *karpv
 
 func (c *CloudProvider) isImageDrifted(nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass) cloudprovider.DriftReason {
 	for _, im := range nodeClass.Status.Images {
-		if strings.HasSuffix(nodeClaim.Status.ImageID, im.SourceImage) {
+		if imagefamily.SameImage(nodeClaim.Status.ImageID, im.SourceImage) {
 			return ""
 		}
 	}

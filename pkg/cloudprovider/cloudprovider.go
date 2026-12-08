@@ -39,14 +39,15 @@ import (
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/apis/v1alpha1"
-	cloudproviderevents "github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/cloudprovider/events"
-	gcperrors "github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/errors"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/imagefamily"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/instance"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/instancetype"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/utils"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/utils/localssd"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
+	cloudproviderevents "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/cloudprovider/events"
+	gcperrors "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/errors"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/metadata"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/imagefamily"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/instance"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/instancetype"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils/localssd"
 )
 
 const CloudProviderName = "gcp"
@@ -92,56 +93,27 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 		return nil, cloudprovider.NewInsufficientCapacityError(fmt.Errorf("resolving node class, %w", err))
 	}
 
-	nodeClassReady := nodeClass.StatusConditions().Get(status.ConditionReady)
-	var readinessErr error
-	if nodeClassReady.IsFalse() {
-		readinessErr = cloudprovider.NewNodeClassNotReadyError(stderrors.New(nodeClassReady.Message))
-	} else if nodeClassReady.IsUnknown() {
-		readinessErr = cloudprovider.NewCreateError(fmt.Errorf("resolving NodeClass readiness, NodeClass is in Ready=Unknown, %s", nodeClassReady.Message), "NodeClassReadinessUnknown", "NodeClass is in Ready=Unknown")
-	}
+	readinessErr := nodeClassReadinessError(nodeClass)
 	if readinessErr != nil && nodeClass.StatusConditions().IsTrue(v1alpha1.ConditionTypeImagesReady) {
 		return nil, readinessErr
 	}
 
-	var inst *instance.Instance
-	var instanceTypes []*cloudprovider.InstanceType
-	if readinessErr != nil {
-		// Adopt cannot launch or depend on current image/offerings availability.
-		inst, err = c.instanceProvider.Adopt(ctx, nodeClaim)
-		if err != nil {
-			return nil, fmt.Errorf("adopting instance, %w", err)
+	inst, instanceTypes, err := c.createOrAdoptInstance(ctx, nodeClaim, nodeClass, readinessErr)
+	if err != nil {
+		if createErr, ok := stderrors.AsType[*cloudprovider.CreateError](err); ok && createErr.ConditionReason == instance.BootDiskTooSmallReason {
+			c.recorder.Publish(cloudproviderevents.NodeClaimBootDiskTooSmall(nodeClaim, createErr.Unwrap()))
 		}
-		if inst == nil {
-			return nil, readinessErr
-		}
-		instanceTypes, err = c.instanceTypeProvider.List(ctx, nodeClass)
-		if err != nil {
-			return nil, cloudprovider.NewCreateError(fmt.Errorf("resolving adopted instance type, %w", err), "InstanceTypeResolutionFailed", "Error resolving adopted instance type")
-		}
-	} else {
-		instanceTypes, err = c.resolveInstanceTypes(ctx, nodeClaim, nodeClass)
-		if err != nil {
-			return nil, cloudprovider.NewCreateError(fmt.Errorf("resolving instance types, %w", err), "InstanceTypeResolutionFailed", "Error resolving instance types")
-		}
-		if len(instanceTypes) == 0 {
-			return nil, cloudprovider.NewInsufficientCapacityError(fmt.Errorf("all requested instance types were unavailable during launch"))
-		}
-		inst, err = c.instanceProvider.Create(ctx, nodeClass, nodeClaim, instanceTypes)
-		if err != nil {
-			return nil, fmt.Errorf("creating instance, %w", err)
-		}
+		return nil, err
 	}
 
 	instanceType, err := c.resolveCreatedInstanceType(ctx, nodeClass, instanceTypes, inst)
 	if err != nil {
 		return nil, err
 	}
-	if readinessErr != nil && instanceType != nil && karpoptions.FromContext(ctx).FeatureGates.NodeOverlay {
-		if nodePoolName, ok := nodeClaim.Labels[karpv1.NodePoolLabelKey]; ok {
-			instanceType, err = c.instanceTypeStore.Apply(nodePoolName, instanceType)
-			if err != nil {
-				return nil, fmt.Errorf("applying nodeoverlays, %w", err)
-			}
+	if readinessErr != nil {
+		instanceType, err = c.applyAdoptedNodeOverlay(ctx, nodeClaim, instanceType)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -150,7 +122,81 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 		v1alpha1.AnnotationGCENodeClassHash:        nodeClass.Hash(),
 		v1alpha1.AnnotationGCENodeClassHashVersion: v1alpha1.GCENodeClassHashVersion,
 	})
+	c.recordNodeLabels(nc, inst)
 	return nc, nil
+}
+
+// recordNodeLabels stores the kube-labels set the VM was launched with on the
+// returned NodeClaim, the one record the node creation controller builds a Node
+// from. Core copies NodeClaim annotations onto the Node at registration, so the
+// registration labels, which only core may add and whose absence before then is
+// its race protection, are removed here. A VM without a usable set gets no
+// annotation; the controller then skips the claim with an event. Adopted VMs get
+// none either, so a claim whose VM was created by an earlier attempt is replaced
+// at the registration timeout on clusters where the provider creates the Node.
+func (c *CloudProvider) recordNodeLabels(nc *karpv1.NodeClaim, inst *instance.Instance) {
+	if inst.KubeLabels == nil {
+		return
+	}
+	labels := lo.OmitByKeys(inst.KubeLabels, []string{karpv1.NodeRegisteredLabelKey, karpv1.NodeInitializedLabelKey})
+	nc.Annotations = lo.Assign(nc.Annotations, map[string]string{v1alpha1.AnnotationNodeLabels: metadata.Labels(labels).String()})
+}
+
+func (c *CloudProvider) applyAdoptedNodeOverlay(ctx context.Context, nodeClaim *karpv1.NodeClaim, instanceType *cloudprovider.InstanceType) (*cloudprovider.InstanceType, error) {
+	if instanceType == nil || !karpoptions.FromContext(ctx).FeatureGates.NodeOverlay {
+		return instanceType, nil
+	}
+	nodePoolName, ok := nodeClaim.Labels[karpv1.NodePoolLabelKey]
+	if !ok {
+		return instanceType, nil
+	}
+	instanceType, err := c.instanceTypeStore.Apply(nodePoolName, instanceType)
+	if err != nil {
+		return nil, fmt.Errorf("applying nodeoverlays, %w", err)
+	}
+	return instanceType, nil
+}
+
+func nodeClassReadinessError(nodeClass *v1alpha1.GCENodeClass) error {
+	nodeClassReady := nodeClass.StatusConditions().Get(status.ConditionReady)
+	if nodeClassReady.IsFalse() {
+		return cloudprovider.NewNodeClassNotReadyError(stderrors.New(nodeClassReady.Message))
+	}
+	if nodeClassReady.IsUnknown() {
+		return cloudprovider.NewCreateError(fmt.Errorf("resolving NodeClass readiness, NodeClass is in Ready=Unknown, %s", nodeClassReady.Message), "NodeClassReadinessUnknown", "NodeClass is in Ready=Unknown")
+	}
+	return nil
+}
+
+func (c *CloudProvider) createOrAdoptInstance(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass, readinessErr error) (*instance.Instance, []*cloudprovider.InstanceType, error) {
+	if readinessErr != nil {
+		// Adopt cannot launch or depend on current image/offerings availability.
+		inst, err := c.instanceProvider.Adopt(ctx, nodeClaim)
+		if err != nil {
+			return nil, nil, fmt.Errorf("adopting instance, %w", err)
+		}
+		if inst == nil {
+			return nil, nil, readinessErr
+		}
+		instanceTypes, err := c.instanceTypeProvider.List(ctx, nodeClass)
+		if err != nil {
+			return nil, nil, cloudprovider.NewCreateError(fmt.Errorf("resolving adopted instance type, %w", err), "InstanceTypeResolutionFailed", "Error resolving adopted instance type")
+		}
+		return inst, instanceTypes, nil
+	}
+
+	instanceTypes, err := c.resolveInstanceTypes(ctx, nodeClaim, nodeClass)
+	if err != nil {
+		return nil, nil, cloudprovider.NewCreateError(fmt.Errorf("resolving instance types, %w", err), "InstanceTypeResolutionFailed", "Error resolving instance types")
+	}
+	if len(instanceTypes) == 0 {
+		return nil, nil, cloudprovider.NewInsufficientCapacityError(fmt.Errorf("all requested instance types were unavailable during launch"))
+	}
+	inst, err := c.instanceProvider.Create(ctx, nodeClass, nodeClaim, instanceTypes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("creating instance, %w", err)
+	}
+	return inst, instanceTypes, nil
 }
 
 func (c *CloudProvider) resolveCreatedInstanceType(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, instanceTypes []*cloudprovider.InstanceType, inst *instance.Instance) (*cloudprovider.InstanceType, error) {

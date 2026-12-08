@@ -23,7 +23,7 @@ Key capabilities:
 
 - **GCENodeClass** — a custom resource that captures all GCP-specific node configuration: image family, disk type and size, service account, network tags, Shielded VM and Confidential VM settings, kubelet configuration, and network overrides
 - **Bootstrap pool discovery** — Karpenter discovers and reuses an existing cluster node pool for bootstrap metadata, avoiding the need to create dedicated template pools (see [Bootstrap pool selection](bootstrap-pool.md))
-- **Direct image catalog queries** — image resolution queries GCP image catalogs directly (`gke-node-images` for Container-Optimized OS, `ubuntu-os-gke-cloud` for Ubuntu), independent of the bootstrap pool
+- **Direct image catalog queries** — image resolution queries GCP image catalogs directly (`gke-node-images` for Container-Optimized OS, `ubuntu-os-gke-cloud` before GKE 1.36 and `gke-ubuntu-node-images` from 1.36 for Ubuntu), independent of the bootstrap pool
 - **Node repair policies** — integrates with GKE's node problem detection to trigger replacement of unhealthy nodes (see [Node repair](node-repair.md))
 
 ## Known limitations
@@ -37,16 +37,18 @@ Key capabilities:
 
 - [Installation](getting-started/installation.md) — deploy Karpenter on a GKE cluster using Helm
 - [Quick start](getting-started/quick-start.md) — create your first NodePool and GCENodeClass, and trigger node provisioning
-- [Terraform](https://github.com/cloudpilot-ai/karpenter-provider-gcp/tree/main/deploy/terraform) — provision the full GCP infrastructure (VPC, GKE cluster, system node pool, service accounts) with Terraform
+- [Terraform](https://github.com/karpenter-gcp/karpenter-provider-gcp/tree/main/deploy/terraform) — provision the full GCP infrastructure (VPC, GKE cluster, system node pool, service accounts) with Terraform
 
 ## Features
 
 - [GPU nodes](gpu-nodes.md) — GPU instance types, driver version control, and device plugin scheduling
 - [Image selection](image-selection.md) — select node images by GKE release channel, version pin, or raw image ID
+- [Node creation](node-creation.md) — how Karpenter creates the Kubernetes `Node` on GKE clusters with control plane node creation
 - [Node repair](node-repair.md) — automatic replacement of nodes that fail GKE health conditions
 - [Spot preemption notice](spot-preemption.md) — get up to two minutes' warning before GCE reclaims a Spot VM
 - [Static capacity](examples/static-capacity.md) — keep a fixed number of nodes running with `spec.replicas`
 - [Image management](image-management.md) — controlling GKE node image selection, version pinning, and drift
+- [Running alongside GKE autoscaling](gke-autoscaling.md) — share a cluster with the GKE cluster autoscaler, node auto-provisioning, and ComputeClasses
 
 ## Reference
 
@@ -66,7 +68,10 @@ Key capabilities:
 
 ## Community
 
+- [Contributing](../CONTRIBUTING.md), [maintainers](../MAINTAINERS.md), and [Code of Conduct](../CODE_OF_CONDUCT.md)
+- [Governance](../GOVERNANCE.md)
+
 - [Slack](https://cloudpilotaicommunity.slack.com/archives/C093V65481H)
 - [Discord](https://discord.gg/WxFWc87QWr)
-- [GitHub Issues](https://github.com/cloudpilot-ai/karpenter-provider-gcp/issues)
+- [GitHub Issues](https://github.com/karpenter-gcp/karpenter-provider-gcp/issues)
 - [Design proposals](../proposals/) — accepted and in-progress architectural proposals

@@ -4,7 +4,7 @@
 
 Set GCE instance metadata key-value pairs for advanced configuration. Values in `spec.metadata` override matching keys from the base instance template; new keys are added.
 
-See [`examples/nodeclass/gcenodeclass-metadata.yaml`](https://github.com/cloudpilot-ai/karpenter-provider-gcp/blob/main/examples/nodeclass/gcenodeclass-metadata.yaml).
+See [`examples/nodeclass/gcenodeclass-metadata.yaml`](https://github.com/karpenter-gcp/karpenter-provider-gcp/blob/main/examples/nodeclass/gcenodeclass-metadata.yaml).
 
 For example, if the base GKE node-pool template sets `serial-port-logging-enable=true`, specifying `serial-port-logging-enable: "false"` in `spec.metadata` results in the provisioned instance having `serial-port-logging-enable=false`.
 
@@ -46,7 +46,7 @@ Using any of these keys causes a CRD validation error at admission time. Custom 
 
 Pre-load container images onto a secondary boot disk to reduce node startup latency. See [GKE container image pre-loading](https://cloud.google.com/kubernetes-engine/docs/how-to/data-container-image-preloading) for how to build the pre-loaded image.
 
-See [`examples/nodeclass/secondary-disk-gcenodeclass.yaml`](https://github.com/cloudpilot-ai/karpenter-provider-gcp/blob/main/examples/nodeclass/secondary-disk-gcenodeclass.yaml).
+See [`examples/nodeclass/secondary-disk-gcenodeclass.yaml`](https://github.com/karpenter-gcp/karpenter-provider-gcp/blob/main/examples/nodeclass/secondary-disk-gcenodeclass.yaml).
 
 ## Data disks
 
@@ -93,6 +93,19 @@ Both settings reduce node allocatable capacity. The scheduler accounts for these
 
 Karpenter also adds a provider-computed 100m CPU scheduling overhead for GKE's node-owned kube-proxy mirror pod on Karpenter nodes. User-provided `systemReserved` values add to this overhead in Karpenter's allocatable estimate, but the kube-proxy overhead is not written into the node's kubelet reservation configuration.
 
+#### Default CPU and memory reservations
+
+When `kubeReserved` does not set `cpu` or `memory`, Karpenter reserves what GKE reserves by default and writes the result to the node's kubelet configuration. Which formula applies follows the bootstrap release of the node's image (see [Bootstrap release](../image-selection.md#bootstrap-release)):
+
+| Bootstrap release                               | Memory                                                                                                | CPU                                                        |
+|-------------------------------------------------|-------------------------------------------------------------------------------------------------------|------------------------------------------------------------|
+| Before `1.37.2-gke.1325000`, or not in GKE form | Tiered percentages of machine memory, then 100 MiB eviction threshold                                 | Tiered percentages of vCPUs                                |
+| `1.37.2-gke.1325000` or later                   | The lower of the earlier tiers and `15 MiB × maxPods + BaseOverhead`, then 100 MiB eviction threshold | Earlier tiers, capped at 1000m; shared-core E2 stays 1060m |
+
+`BaseOverhead` is 500 MiB for `ContainerOptimizedOS` and 700 MiB for `Ubuntu`, and `maxPods` is `kubeletConfiguration.maxPods` (default 110). Node classes with the `Custom` image family, such as raw image IDs without `spec.imageFamily`, keep the earlier formula. The release is chosen per instance type from the same image the node launches with, so the scheduler's allocatable estimate matches the node's kubelet reservation. See [GKE node sizing](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/plan-node-sizes#memory_and_cpu_reservations).
+
+`kubeletConfiguration.kubeReserved` `cpu` and `memory` are the equivalent of GKE's [`reservedResourcesConfig`](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/node-system-config#system-resource-reservations) (`memoryReservedMib`, `cpuReservedMillicore`), so there is no separate field for it. They replace the default for the key they set. Unlike GKE, Karpenter does not require the value to be at least the default or below 50% of node capacity. GKE's documentation does not say whether `memoryReservedMib` includes the 100 MiB eviction threshold, which Karpenter models separately from `kubeReserved`; confirm the effective allocatable on a node before copying a GKE value.
+
 When you set a partial `kubeReserved` (for example, only `cpu`), Karpenter preserves provider-computed defaults for unspecified keys like `ephemeral-storage` based on boot disk size.
 
 ### Eviction thresholds
@@ -132,6 +145,22 @@ kubeletConfiguration:
 
 Both values are reflected in `node.status.capacity.pods` and used by the scheduler.
 
+`maxPods` accepts 0–512, matching GKE Standard's limit, and also sizes the node's Pod alias IP range as GKE's `max_pods_per_node` does:
+
+| `maxPods` | Alias range per node    |
+|-----------|-------------------------|
+| 1–8       | `/28`                   |
+| 9–16      | `/27`                   |
+| 17–32     | `/26`                   |
+| 33–64     | `/25`                   |
+| 65–128    | `/24`                   |
+| 129–256   | `/23`                   |
+| 257–512   | `/22` (1,024 addresses) |
+
+The range is sized from `maxPods`, not from the lower capacity `podsPerCore` may produce. `podsPerCore` cannot raise the limit: without `maxPods`, nodes keep the default of 110 pods. A `/22` block per node needs a Pod secondary range with room for it, for example `/21` holds only two nodes. If no range can supply the block, Compute rejects the launch; when it reports IP space exhausted, the usual [pod range fallback](networking.md#custom-pod-ip-range) and offering backoff apply. Raising `maxPods` on an existing NodeClass replaces nodes through normal drift; existing nodes keep their range.
+
+GKE's [release note of 2026-09-25](https://docs.cloud.google.com/kubernetes-engine/docs/release-notes#September_25_2026) does not state a minimum GKE version for 257–512 Pods per node; check the [GKE documentation](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/flexible-pod-cidr) for your cluster's version before relying on it.
+
 ### Other settings
 
 Additional kubelet configuration options:
@@ -141,12 +170,14 @@ kubeletConfiguration:
   clusterDNS:
     - 10.0.1.100
   cpuCFSQuota: false
+  cpuManagerPolicy: static
   imageGCHighThresholdPercent: 85
   imageGCLowThresholdPercent: 80
 ```
 
 - `clusterDNS` — override cluster DNS server addresses
 - `cpuCFSQuota` — enable or disable CPU CFS quota enforcement for containers with CPU limits
+- `cpuManagerPolicy` — `static` gives containers of Guaranteed pods that request whole CPUs exclusive cores; when omitted, nodes inherit the CPU manager policy from the kubelet configuration of the [bootstrap pool](../bootstrap-pool.md). See [CPU management policies](https://kubernetes.io/docs/tasks/administer-cluster/cpu-management-policies/#configuring-cpu-management-policies)
 - `imageGCHighThresholdPercent` / `imageGCLowThresholdPercent` — control when kubelet garbage-collects unused container images
 
 By default, kubelet pulls container images one at a time per node. This serializes every DaemonSet image (CNI, logging, CSI, metrics) on freshly provisioned nodes and adds bootstrap latency. Setting `serializeImagePulls: false` together with `maxParallelImagePulls` parallelizes pulls to reduce that latency, mirroring GKE's [`NodeKubeletConfig.maxParallelImagePulls`](https://cloud.google.com/kubernetes-engine/docs/reference/rest/v1/NodeKubeletConfig).
@@ -281,7 +312,7 @@ resources:
     hugepages-2Mi: 1Gi
 ```
 
-See [`examples/nodeclass/hugepages-gcenodeclass.yaml`](https://github.com/cloudpilot-ai/karpenter-provider-gcp/blob/main/examples/nodeclass/hugepages-gcenodeclass.yaml) for a complete GCENodeClass and NodeOverlay, and [Manage HugePages](https://kubernetes.io/docs/tasks/manage-hugepages/scheduling-hugepages/) for how pods consume hugepages.
+See [`examples/nodeclass/hugepages-gcenodeclass.yaml`](https://github.com/karpenter-gcp/karpenter-provider-gcp/blob/main/examples/nodeclass/hugepages-gcenodeclass.yaml) for a complete GCENodeClass and NodeOverlay, and [Manage HugePages](https://kubernetes.io/docs/tasks/manage-hugepages/scheduling-hugepages/) for how pods consume hugepages.
 
 ## Shielded VM
 
@@ -434,15 +465,19 @@ If the requirements allow more than one count, Karpenter does not launch the nod
 
 In `Ephemeral` mode, Karpenter checks a Pod's `ephemeral-storage` request against the capacity of the selected disks. Most machine types provide 375 GiB per disk. Z3 virtual machines provide 3,000 GiB, the Z3 bare-metal type `z3-highmem-192-highlssd-metal` provides 6,000 GiB, and Z4D provides 3,500 GiB. The request does not choose the count. In `RawBlock` mode, `ephemeral-storage` reflects only the boot disk.
 
-Z4D supports only Hyperdisk. If you set a boot disk `category`, choose a Hyperdisk type such as `hyperdisk-balanced`.
+Z4D and Z4M support only Hyperdisk. If you specify a boot disk `category`, choose a supported Hyperdisk boot type, such as `hyperdisk-balanced`. Leave `gvnic` unset for GCE's default, or set `gvnic.enabled` to `true`. Do not set it to `false`.
 
 Karpenter sets `scheduling.onHostMaintenance` to `MIGRATE` for on-demand Z3 and Z4D virtual machine (non-bare-metal) nodes, so they live-migrate during host maintenance. Compute Engine cannot live-migrate Z3 shapes with more than 18 TiB of bundled local SSD or Z4D shapes with more than 42,000 GiB. Karpenter sets `TERMINATE` for those shapes and for Spot nodes.
 
-If you are upgrading from a version that accepted `spec.disks[].category: local-ssd`, see [`MIGRATION.md`](https://github.com/cloudpilot-ai/karpenter-provider-gcp/blob/main/MIGRATION.md).
+[Z4M](https://cloud.google.com/compute/docs/storage-optimized-machines#z4m_machine_types) includes 14,000 GiB per bundled SSD. The `z4m-highmem-16`, `z4m-highmem-32`, and `z4m-highmem-48` shapes have one, two, and three SSDs. The `z4m-highmem-192` shape has twelve. Karpenter uses `MIGRATE` for on-demand Z4M nodes with up to 42,000 GiB and `TERMINATE` above that limit or for Spot nodes. The 16- and 32-vCPU shapes do not support Hyperdisk Extreme.
+
+Z4M requires GKE `1.36.3-gke.1767000` or later; see the [GKE release notes](https://cloud.google.com/kubernetes-engine/docs/release-notes#October_19_2026). GKE does not support Z4M bare metal. Cloud RDMA is outside this provider's Z4M support. Z4M also requires regional entries in the provider's pricing data before Karpenter can offer these machines.
+
+If you are upgrading from a version that accepted `spec.disks[].category: local-ssd`, see [`MIGRATION.md`](https://github.com/karpenter-gcp/karpenter-provider-gcp/blob/main/MIGRATION.md).
 
 ## Disk type scheduling
 
-Karpenter applies `disk-type.gke.io/*` labels to provisioned nodes based on the instance type's machine family. These labels indicate which persistent disk types the instance supports, enabling two capabilities:
+Karpenter applies `disk-type.gke.io/*` labels to provisioned nodes based on the instance type's disk compatibility. These labels indicate which persistent disk types the instance supports, enabling two capabilities:
 
 1. **NodePool requirements** — constrain scheduling to instance types that support specific disk types
 2. **PD CSI topology scheduling** — enable StorageClasses with `allowedTopologies` based on disk-type labels
@@ -522,7 +557,7 @@ The supported labels correspond to GCP disk types:
 | `disk-type.gke.io/hyperdisk-ml`                         | Hyperdisk ML                         |
 | `disk-type.gke.io/hyperdisk-balanced-high-availability` | Hyperdisk Balanced High Availability |
 
-Disk compatibility is determined at the machine family level (`n2`, `c3`, `e2`), not the specific instance size. See the [GCP machine family disk support matrix](https://cloud.google.com/compute/docs/disks#disk-types) for which families support which disk types.
+Disk compatibility generally comes from machine-family data (`n2`, `c3`, `e2`). Z4M also has a size restriction: its 16- and 32-vCPU shapes do not support Hyperdisk Extreme. See the [GCP machine family disk support matrix](https://cloud.google.com/compute/docs/disks#disk-types) for which families support which disk types.
 
 ### PD CSI topology scheduling
 

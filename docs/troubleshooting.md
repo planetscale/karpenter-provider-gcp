@@ -154,13 +154,63 @@ Karpenter discovers an existing RUNNING node pool for bootstrap metadata rather 
 
 ## CSR (Certificate Signing Request) not approved
 
-Karpenter runs a CSR approver controller that automatically approves node bootstrap CSRs. If nodes fail to join with a TLS error, check whether CSR auto-approval is working:
+Karpenter runs a CSR approver controller that approves kubelet client CSRs (signer `kubernetes.io/kube-apiserver-client-kubelet`) for nodes it launched. It approves a CSR when all of these are true:
+
+- The request subject is `CN=system:node:<name>` with `O=system:nodes`, and the request has no subject alternative names. The only other organizations allowed are at most one `gke:nodepool:name:<pool>` and at most one `gke:instance:<project-number>:<zone>:<id>`. GKE adds both. When they are present:
+  - The requester must already be in the `gke:nodepool:name:<pool>` group.
+  - On renewal, the node must already be in the `gke:instance:*` group. On bootstrap, the zone in `gke:instance:*` must match the NodeClaim's zone. The instance ID is not checked.
+- The usages include `client auth` and are limited to `digital signature`, `key encipherment`, and `client auth`.
+- One of these is true:
+  - The requester is a GKE bootstrap identity, `kubelet-nodepool-bootstrap` or `kubelet-bootstrap`, and `<name>` is the instance of a non-deleting GCE NodeClaim with `Launched=True` that has not registered yet.
+  - The requester is `system:node:<name>` in the authenticated `system:nodes` group, renewing its own certificate. A GCE NodeClaim has `Registered=True`, with both its node name and GCE instance name matching `<name>`. Self-renewal remains allowed during drain/deletion.
+
+Eligible NodeClaims must reference this provider's `GCENodeClass` and have a complete GCE ProviderID. See the [CSR approval security contract](security/csr-approval.md) for the authorization boundary, regression checks and remaining limitations.
+
+Every GKE node pool has a bootstrap credential, and every credential authenticates as `kubelet-nodepool-bootstrap` or `kubelet-bootstrap`. A node that has any of these credentials can request the name of a new Karpenter node until that node registers.
+
+The controller leaves every other CSR pending for GKE or a cluster administrator. If nodes fail to join with a TLS error, check whether CSR auto-approval is working:
 
 ```sh
 kubectl get csr
 ```
 
-Pending CSRs for Karpenter nodes should be approved automatically. If they are stuck in `Pending`, check the Karpenter controller logs for CSR-related errors and verify that the controller has the `certificates.k8s.io` RBAC permission to approve CSRs.
+Pending CSRs for Karpenter nodes should be approved automatically. If they are stuck in `Pending`, check the Karpenter controller logs for CSR-related errors (the reason a CSR was not approved is logged at debug level) and verify that the controller has the `certificates.k8s.io` RBAC permission to approve CSRs.
+
+---
+
+## NodeClaim stays unregistered although the VM runs
+
+Symptom: the VM is `RUNNING`, its kubelet requested a certificate and the CSR was approved, but the NodeClaim shows `Registered=Unknown` (`NodeNotFound`) until it times out after 15 minutes and is replaced.
+
+The usual cause is a cluster with control plane node creation, where GKE does not create a `Node` for Karpenter VMs:
+
+```sh
+gcloud container clusters describe <cluster> --location <location> --format='value(nodeCreationConfig.nodeCreationMode)'
+```
+
+`VIA_CONTROL_PLANE` means Karpenter must create the `Node` itself. Check the NodeClaim for the `kubelet-enrolled-at` annotation (set when the CSR was approved) and its events:
+
+```sh
+kubectl get nodeclaim <name> -o jsonpath='{.metadata.annotations}'
+kubectl describe nodeclaim <name>
+```
+
+- `NodeCreatedByController`: Karpenter created the `Node`; continue with the kubelet and the cloud controller manager.
+- `NodeCreationSkipped` mentioning the `karpenter.k8s.gcp/node-labels` annotation: the NodeClaim has no usable label record, typically because it was launched by an older Karpenter version, or its VM was adopted after an interrupted launch. Karpenter does not retry; the claim is replaced at the registration timeout.
+- `NodeNameCollision`: a different `Node` already uses the instance name or provider ID; Karpenter leaves it unchanged. Delete the stale `Node` if the instance it describes is gone.
+- No annotation: the CSR was never approved; see [CSR not approved](#csr-certificate-signing-request-not-approved).
+- A `Node` exists but never becomes Ready, and GKE agents (`anetd`, the metadata server) fail: compare the `Node`'s labels and taints with a GKE-managed node's. A controller-created `Node` carries the annotation `karpenter.k8s.gcp/created-by: nodecreation-controller`.
+
+On a Karpenter version without node creation support, a cluster in `VIA_CONTROL_PLANE` mode needs kubelet registration instead. Switch the cluster; the change applies only to nodes created afterwards, and Karpenter replaces the unregistered NodeClaims on its own:
+
+```sh
+gcloud container clusters update <cluster> --location=<location> \
+  --node-creation-mode=KUBELET
+```
+
+With the [Terraform module](https://github.com/karpenter-gcp/karpenter-provider-gcp/tree/main/deploy/terraform), set `node_creation_mode = "VIA_KUBELET"` instead.
+
+See [Node creation](node-creation.md) for how it works and its limits.
 
 ---
 
@@ -225,12 +275,14 @@ Karpenter detects arm64 architecture directly from the GCP Compute API. All arm6
 
 Image resolution queries GCP image catalogs directly and does not depend on the bootstrap pool. Bootstrap pool discovery and kube-env patching allow a single source pool (of any architecture) to bootstrap nodes of any OS and architecture combination. See [Bootstrap pool selection](bootstrap-pool.md) for details.
 
-For the `Ubuntu` families, each architecture is resolved independently from the image catalog: Karpenter selects the newest clean `amd64` image and the newest clean `arm64` image separately, and excludes specialized variant builds (e.g. `-tpu`, `-cgroupsv1`, `-linux64k`, `-test`). If no `arm64` image exists for the cluster's Kubernetes minor version, the `GCENodeClass` reports `ImagesReady=False` with reason `ImageResolutionFailed` rather than resolving an `amd64`-only image set — so an arm64 pool never appears ready while it cannot actually provision. If you see this, confirm an `arm64` image is published for your Kubernetes version:
+For `family: Ubuntu`, each architecture is resolved independently from the image catalog: Karpenter selects the newest clean `amd64` image and the newest clean `arm64` image separately, and excludes specialized variant builds (e.g. `-tpu`, `-cgroupsv1`, `-linux64k`, `-64k`, `-hwe`, `-acs`, `-test`). If no `arm64` image exists for the cluster's Kubernetes minor version, the `GCENodeClass` reports `ImagesReady=False` with reason `ImageResolutionFailed` rather than resolving an `amd64`-only image set — so an arm64 pool never appears ready while it cannot actually provision. If you see this, confirm an `arm64` image is published for your Kubernetes version. Use project `ubuntu-os-gke-cloud` for Kubernetes before 1.36 and `gke-ubuntu-node-images` for 1.36 and later, and the release token of your `osVersion` without the dot (`2204`, `2404` or `2604`):
 
 ```sh
-gcloud compute images list --project=ubuntu-os-gke-cloud \
+gcloud compute images list --project=<ubuntu-image-project> \
   --filter="name~'^ubuntu-gke-2404-<major>-<minor>-arm64-v'" --sort-by=~creationTimestamp
 ```
+
+The same `ImageResolutionFailed` for both architectures usually means GKE does not publish that Ubuntu release for the cluster's minor (for example Ubuntu 22.04 after Kubernetes 1.31, or Ubuntu 24.04 on Kubernetes 1.38); switch `osVersion` to a release that does.
 
 To verify arm64 machine types are available in your cluster's region:
 
@@ -333,6 +385,14 @@ If the condition persists, confirm that the boot image status is `READY`:
 ```sh
 gcloud compute images describe <image-name> --project <image-project> --format="value(status)"
 ```
+
+---
+
+## NodeClaim launch fails with `BootDiskTooSmall`
+
+If the `NodeClaim` `Launched` condition reports the reason `BootDiskTooSmall`, and the NodeClaim has a `BootDiskTooSmall` Warning event, GCE rejected the boot disk because it is smaller than the boot image ("Requested disk size cannot be smaller than the image size"). The Ubuntu per-patch image used on GKE 1.36 and later is 12 GiB, so an explicit boot disk of 10 or 11 GiB fails; the COS per-patch images are larger still (15 GiB).
+
+Raise `sizeGiB` of the boot disk (`spec.disks[]` with `boot: true`) in the GCENodeClass to at least the image size. The problem affects every instance type, so Karpenter does not try the next one or mark any offering unavailable, and the launch succeeds after the NodeClass is updated.
 
 ---
 

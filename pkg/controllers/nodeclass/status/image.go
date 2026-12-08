@@ -27,8 +27,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/apis/v1alpha1"
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/providers/imagefamily"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/imagefamily"
 )
 
 const (
@@ -80,8 +80,9 @@ func (i *Image) Reconcile(ctx context.Context, nodeClass *v1alpha1.GCENodeClass)
 			return reqs[i].Key < reqs[j].Key
 		})
 		return v1alpha1.Image{
-			SourceImage:  image.SourceImage,
-			Requirements: reqs,
+			SourceImage:       image.SourceImage,
+			KubernetesVersion: image.KubernetesVersion,
+			Requirements:      reqs,
 		}
 	})
 	nodeClass.StatusConditions().SetTrue(v1alpha1.ConditionTypeImagesReady)

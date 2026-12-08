@@ -148,7 +148,7 @@ type GCENodeClassSpec struct {
 	// +kubebuilder:validation:Enum=SEV;SEV_SNP;TDX
 	// +optional
 	ConfidentialInstanceType *string `json:"confidentialInstanceType,omitempty"`
-	// NetworkConfig allows overriding per-interface network settings for provisioned nodes.
+	// NetworkConfig configures networking for provisioned nodes.
 	// +optional
 	NetworkConfig *NetworkConfig `json:"networkConfig,omitempty"`
 	// AutoGPUTaint, when true, automatically applies nvidia.com/gpu=present:NoSchedule
@@ -231,14 +231,16 @@ type VirtualNIC struct {
 }
 
 // NetworkConfig holds network settings for provisioned nodes.
-// The shape mirrors the Terraform google_container_node_pool network_config block
-// so that operators already familiar with GKE node pools can transfer that knowledge directly.
 type NetworkConfig struct {
 	// EnablePrivateNodes controls whether provisioned nodes have internal IP addresses only
 	// (no external IP). When unset, defaults to the cluster's EnablePrivateNodes setting.
 	// Mirrors GKE node pool network_config.enable_private_nodes.
 	// +optional
 	EnablePrivateNodes *bool `json:"enablePrivateNodes,omitempty"`
+	// CanIPForward enables Compute Engine IP forwarding on all VM interfaces.
+	// Defaults to false.
+	// +optional
+	CanIPForward bool `json:"canIpForward,omitempty"`
 	// Subnetwork is the subnetwork for the primary network interface.
 	// Format: projects/{project}/regions/{region}/subnetworks/{name}
 	// When unset, defaults to the cluster's primary subnetwork.
@@ -275,7 +277,8 @@ type AdditionalNetworkInterface struct {
 // +kubebuilder:validation:XValidation:message="ContainerOptimizedOS version must be 'latest' or 'milestone.build.build.build' (e.g. '125.19216.104.126')",rule="!has(self.version) || !has(self.family) || self.family != 'ContainerOptimizedOS' || self.version == 'latest' || self.version.matches('^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$')"
 // +kubebuilder:validation:XValidation:message="Ubuntu2404 version must be 'latest' or 'vYYYYMMDD' with an optional release letter (e.g. 'v20260416', 'v20251218a')",rule="!has(self.version) || !has(self.family) || self.family != 'Ubuntu2404' || self.version == 'latest' || self.version.matches('^v[0-9]{8}[a-z]?$')"
 // +kubebuilder:validation:XValidation:message="Ubuntu2204 version must be 'latest' or 'vYYYYMMDD' with an optional release letter (e.g. 'v20260416', 'v20251218a')",rule="!has(self.version) || !has(self.family) || self.family != 'Ubuntu2204' || self.version == 'latest' || self.version.matches('^v[0-9]{8}[a-z]?$')"
-// +kubebuilder:validation:XValidation:message="family 'Ubuntu' is not valid; use Ubuntu2404 for Ubuntu 24.04 or Ubuntu2204 for Ubuntu 22.04",rule="!has(self.family) || self.family != 'Ubuntu'"
+// +kubebuilder:validation:XValidation:message="Ubuntu version must be 'latest' or 'vYYYYMMDD' with an optional release letter (e.g. 'v20260416', 'v20251218a')",rule="!has(self.version) || !has(self.family) || self.family != 'Ubuntu' || self.version == 'latest' || self.version.matches('^v[0-9]{8}[a-z]?$')"
+// +kubebuilder:validation:XValidation:message="osVersion is only supported for family Ubuntu",rule="!has(self.osVersion) || (has(self.family) && self.family == 'Ubuntu')"
 type ImageSelectorTerm struct {
 	// Deprecated: use Family with Channel or Version instead.
 	// Alias specifies which GKE image to select.
@@ -293,10 +296,24 @@ type ImageSelectorTerm struct {
 	// +optional
 	ID string `json:"id,omitempty"`
 	// Family specifies the OS image family. Required when using Channel or Version.
-	// Valid values: ContainerOptimizedOS, Ubuntu2404, Ubuntu2204.
-	// +kubebuilder:validation:Enum=ContainerOptimizedOS;Ubuntu2404;Ubuntu2204
+	// Valid values: ContainerOptimizedOS, Ubuntu (with an optional OSVersion), and the deprecated
+	// Ubuntu2404 and Ubuntu2204, which are equivalent to Ubuntu with osVersion 24.04 and 22.04.
+	// +kubebuilder:validation:Enum=ContainerOptimizedOS;Ubuntu;Ubuntu2404;Ubuntu2204
 	// +optional
 	Family string `json:"family,omitempty"`
+	// OSVersion selects the Ubuntu release for family Ubuntu: a release such as "24.04", or
+	// "default" for the release GKE uses by default for the cluster's Kubernetes version. Omitting
+	// it for family Ubuntu means "default". It is not allowed for other families. A fixed release
+	// never changes on its own; "default" follows GKE and can change when the cluster is upgraded
+	// across a version GKE moved its default at, which drifts nodes to the new image. For cluster
+	// versions this Karpenter release has not verified, "default" uses GKE's current documented
+	// default (24.04) and logs a warning. GKE publishes each release only for some Kubernetes
+	// minors; an unavailable release fails image resolution instead of falling back to another
+	// release. Version still pins the image build within the release.
+	// +kubebuilder:validation:Pattern=`^(default|[0-9]{2}\.[0-9]{2})$`
+	// +kubebuilder:validation:MaxLength=7
+	// +optional
+	OSVersion string `json:"osVersion,omitempty"`
 	// Channel specifies the GKE release channel to follow. Only valid when Family is ContainerOptimizedOS.
 	// Use "cluster" to track the channel the cluster is enrolled in.
 	// +kubebuilder:validation:Enum=rapid;regular;stable;extended;cluster
@@ -304,7 +321,7 @@ type ImageSelectorTerm struct {
 	Channel string `json:"channel,omitempty"`
 	// Version pins the image to a specific version or "latest".
 	// For ContainerOptimizedOS: "latest" or "milestone.build.build.build" (e.g. "125.19216.104.126").
-	// For Ubuntu2404/Ubuntu2204: "latest" or "vYYYYMMDD" with an optional release letter (e.g. "v20260416", "v20251218a").
+	// For Ubuntu (and the deprecated Ubuntu2404/Ubuntu2204): "latest" or "vYYYYMMDD" with an optional release letter (e.g. "v20260416", "v20251218a").
 	// +kubebuilder:validation:MaxLength=32
 	// +optional
 	Version string `json:"version,omitempty"`
@@ -335,14 +352,18 @@ type KubeletQuantity string
 // https://github.com/kubernetes/kubernetes/blob/9f82d81e55cafdedab619ea25cabf5d42736dacf/cmd/kubelet/app/options/options.go#L53
 // +kubebuilder:validation:XValidation:message="maxParallelImagePulls greater than 1 requires serializeImagePulls to be explicitly set to false",rule="!has(self.maxParallelImagePulls) || self.maxParallelImagePulls < 2 || (has(self.serializeImagePulls) && self.serializeImagePulls == false)"
 // +kubebuilder:validation:XValidation:message="shutdownGracePeriodCriticalPods requires shutdownGracePeriod and must not exceed it",rule="!has(self.shutdownGracePeriodCriticalPods) || (has(self.shutdownGracePeriod) && duration(self.shutdownGracePeriodCriticalPods) <= duration(self.shutdownGracePeriod))"
+// +kubebuilder:validation:XValidation:message="cpuManagerPolicy static requires a positive cpu in kubeReserved or systemReserved",rule="!has(self.cpuManagerPolicy) || self.cpuManagerPolicy != 'static' || !has(self.kubeReserved) || !('cpu' in self.kubeReserved) || quantity(self.kubeReserved['cpu']).isGreaterThan(quantity('0')) || (has(self.systemReserved) && 'cpu' in self.systemReserved && quantity(self.systemReserved['cpu']).isGreaterThan(quantity('0')))"
 type KubeletConfiguration struct {
 	// clusterDNS is a list of IP addresses for the cluster DNS server.
 	// Note that not all providers may use all addresses.
 	//+optional
 	ClusterDNS []string `json:"clusterDNS,omitempty"`
 	// MaxPods is an override for the maximum number of pods that can run on
-	// a worker node instance.
+	// a worker node instance. It also sizes the node's pod alias IP range, as
+	// GKE max_pods_per_node does: up to 512 pods are supported on GKE Standard
+	// clusters, and values above 256 use a /22 range per node.
 	// +kubebuilder:validation:Minimum:=0
+	// +kubebuilder:validation:Maximum:=512
 	// +optional
 	MaxPods *int32 `json:"maxPods,omitempty"`
 	// PodsPerCore is an override for the number of pods that can run on a worker node
@@ -406,6 +427,12 @@ type KubeletConfiguration struct {
 	// CPUCFSQuota enables CPU CFS quota enforcement for containers that specify CPU limits.
 	// +optional
 	CPUCFSQuota *bool `json:"cpuCFSQuota,omitempty"`
+	// CPUManagerPolicy is the kubelet CPU manager policy. With static, containers
+	// of Guaranteed pods that request whole CPUs get exclusive cores.
+	// Default: none
+	// +kubebuilder:validation:Enum:={none,static}
+	// +optional
+	CPUManagerPolicy string `json:"cpuManagerPolicy,omitempty"`
 	// SerializeImagePulls, when enabled, tells the kubelet to pull images one at a
 	// time. Must be explicitly set to false to set MaxParallelImagePulls above 1.
 	// Default: true
@@ -633,7 +660,8 @@ type AdvancedMachineFeatures struct {
 	ThreadsPerCore *int32 `json:"threadsPerCore,omitempty"`
 }
 
-// GCENodeClass is the Schema for the GCENodeClass API
+// GCENodeClass defines GCP-specific node configuration (image, disks, network, labels,
+// kubelet and metadata settings) applied to the GCE instances Karpenter launches.
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 // +kubebuilder:resource:path=gcenodeclasses,scope=Cluster,categories=karpenter,shortName={gcenc,gcencs}
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type==\"Ready\")].status",description=""
@@ -683,13 +711,13 @@ func (in *GCENodeClass) ImageFamily() string {
 	if alias := in.Alias(); alias != nil {
 		return alias.Family
 	}
-	// Scan family-based ImageSelectorTerms. Ubuntu2404 and Ubuntu2204 both map to
-	// ImageFamilyUbuntu so downstream code (PatchKubeEnvForOSType) keeps working.
+	// Scan family-based ImageSelectorTerms. Every Ubuntu release maps to ImageFamilyUbuntu so
+	// downstream code (PatchKubeEnvForOSType) keeps working.
 	for _, term := range in.Spec.ImageSelectorTerms {
 		switch term.Family {
 		case ImageFamilyContainerOptimizedOS:
 			return ImageFamilyContainerOptimizedOS
-		case ImageFamilyUbuntu2404, ImageFamilyUbuntu2204:
+		case ImageFamilyUbuntu, ImageFamilyUbuntu2404, ImageFamilyUbuntu2204:
 			return ImageFamilyUbuntu
 		}
 	}

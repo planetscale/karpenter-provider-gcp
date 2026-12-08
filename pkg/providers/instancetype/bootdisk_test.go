@@ -22,7 +22,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cloudpilot-ai/karpenter-provider-gcp/pkg/apis/v1alpha1"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
 )
 
 func swapEnabledNodeClass(disks ...v1alpha1.Disk) *v1alpha1.GCENodeClass {
@@ -40,6 +40,7 @@ func TestResolveBootDiskSwapCreatesDefaultBootDisk(t *testing.T) {
 		"pd-standard where supported":                    {instanceType: "n2-standard-4", wantType: "pd-standard"},
 		"pd-balanced when pd-standard is not":            {instanceType: "c3-standard-4", wantType: "pd-balanced"},
 		"hyperdisk-balanced for hyperdisk-only families": {instanceType: "n4-standard-4", wantType: "hyperdisk-balanced"},
+		"hyperdisk-balanced for z4m":                     {instanceType: "z4m-highmem-16", wantType: "hyperdisk-balanced"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := ResolveBootDiskSwap(swapEnabledNodeClass(), tc.instanceType, 16384)

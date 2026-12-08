@@ -91,8 +91,9 @@ _Appears in:_
 
 
 GCECustomMachineType registers a GCE custom machine type so the instance type provider can
-discover it, price it, and make it available for scheduling like any predefined shape. See
-proposals/0009-custom-machine-type-catalog.md.
+discover it, price it, and make it available for scheduling like any predefined shape.
+
+See proposals/0009-custom-machine-type-catalog.md.
 
 
 
@@ -172,7 +173,8 @@ _Appears in:_
 
 
 
-GCENodeClass is the Schema for the GCENodeClass API
+GCENodeClass defines GCP-specific node configuration (image, disks, network, labels,
+kubelet and metadata settings) applied to the GCE instances Karpenter launches.
 
 
 
@@ -219,7 +221,7 @@ _Appears in:_
 | `gvnic` _[VirtualNIC](#virtualnic)_ | GVNIC configures Google Virtual NIC on every network interface of provisioned nodes.<br />When unset, GCE chooses the interface type. Mirrors GKE NodeConfig.gvnic<br />(Terraform node_config.gvnic). |  | Optional: \{\} <br /> |
 | `advancedMachineFeatures` _[AdvancedMachineFeatures](#advancedmachinefeatures)_ | AdvancedMachineFeatures configures advanced CPU and virtualisation options for provisioned nodes. |  | Optional: \{\} <br /> |
 | `confidentialInstanceType` _string_ | ConfidentialInstanceType enables Confidential VM for provisioned nodes using the<br />named technology (AMD SEV / SEV-SNP or Intel TDX), providing in-use memory<br />encryption. Leave unset to disable. Only supported on specific machine families. |  | Enum: [SEV SEV_SNP TDX] <br />Optional: \{\} <br /> |
-| `networkConfig` _[NetworkConfig](#networkconfig)_ | NetworkConfig allows overriding per-interface network settings for provisioned nodes. |  | Optional: \{\} <br /> |
+| `networkConfig` _[NetworkConfig](#networkconfig)_ | NetworkConfig configures networking for provisioned nodes. |  | Optional: \{\} <br /> |
 | `autoGPUTaint` _boolean_ | AutoGPUTaint, when true, automatically applies nvidia.com/gpu=present:NoSchedule<br />to any GPU node at provisioning time, regardless of the NodePool configuration.<br />Disabled by default to preserve backward compatibility. |  | Optional: \{\} <br /> |
 | `gpuDriverVersion` _string_ | GPUDriverVersion controls which NVIDIA driver version GKE installs on GPU nodes.<br />Mirrors the GKE node pool gpu_driver_installation_config.gpu_driver_version field.<br />Valid values: "default" (GKE-recommended stable), "latest" (newest, COS only),<br />"disabled" (skip automatic installation).<br />Ignored for non-GPU instance types. | default | Enum: [default latest disabled] <br />Optional: \{\} <br /> |
 | `gpuSharingConfig` _[GPUSharingConfig](#gpusharingconfig)_ | GPUSharingConfig lets multiple containers share each physical GPU.<br />Mirrors the GKE node pool guest_accelerator.gpu_sharing_config field.<br />Ignored for non-GPU instance types. |  | Optional: \{\} <br /> |
@@ -312,6 +314,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `sourceImage` _string_ | SourceImage represents the source image, format like projects/gke-node-images/global/images/gke-1309-gke1046000-cos-113-18244-291-9-c-pre |  | Required: \{\} <br /> |
+| `kubernetesVersion` _string_ | KubernetesVersion is the GKE release selected with this image for new-node bootstrap.<br />It is independent of the source node pool version and is not a drift trigger.<br />Older controller status is refreshed before a new VM can use this image. |  | Optional: \{\} <br /> |
 | `requirements` _[NodeSelectorRequirement](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#nodeselectorrequirement-v1-core) array_ | Requirements of the Image to be utilized on an instance type |  | Required: \{\} <br /> |
 
 
@@ -331,9 +334,10 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `alias` _string_ | Deprecated: use Family with Channel or Version instead.<br />Alias specifies which GKE image to select.<br />Valid families include: ContainerOptimizedOS, Ubuntu |  | MaxLength: 60 <br />Optional: \{\} <br /> |
 | `id` _string_ | ID specifies a GKE image by its full resource URL. |  | MaxLength: 160 <br />Optional: \{\} <br /> |
-| `family` _string_ | Family specifies the OS image family. Required when using Channel or Version.<br />Valid values: ContainerOptimizedOS, Ubuntu2404, Ubuntu2204. |  | Enum: [ContainerOptimizedOS Ubuntu2404 Ubuntu2204] <br />Optional: \{\} <br /> |
+| `family` _string_ | Family specifies the OS image family. Required when using Channel or Version.<br />Valid values: ContainerOptimizedOS, Ubuntu (with an optional OSVersion), and the deprecated<br />Ubuntu2404 and Ubuntu2204, which are equivalent to Ubuntu with osVersion 24.04 and 22.04. |  | Enum: [ContainerOptimizedOS Ubuntu Ubuntu2404 Ubuntu2204] <br />Optional: \{\} <br /> |
+| `osVersion` _string_ | OSVersion selects the Ubuntu release for family Ubuntu: a release such as "24.04", or<br />"default" for the release GKE uses by default for the cluster's Kubernetes version. Omitting<br />it for family Ubuntu means "default". It is not allowed for other families. A fixed release<br />never changes on its own; "default" follows GKE and can change when the cluster is upgraded<br />across a version GKE moved its default at, which drifts nodes to the new image. For cluster<br />versions this Karpenter release has not verified, "default" uses GKE's current documented<br />default (24.04) and logs a warning. GKE publishes each release only for some Kubernetes<br />minors; an unavailable release fails image resolution instead of falling back to another<br />release. Version still pins the image build within the release. |  | MaxLength: 7 <br />Pattern: `^(default\|[0-9]\{2\}\.[0-9]\{2\})$` <br />Optional: \{\} <br /> |
 | `channel` _string_ | Channel specifies the GKE release channel to follow. Only valid when Family is ContainerOptimizedOS.<br />Use "cluster" to track the channel the cluster is enrolled in. |  | Enum: [rapid regular stable extended cluster] <br />Optional: \{\} <br /> |
-| `version` _string_ | Version pins the image to a specific version or "latest".<br />For ContainerOptimizedOS: "latest" or "milestone.build.build.build" (e.g. "125.19216.104.126").<br />For Ubuntu2404/Ubuntu2204: "latest" or "vYYYYMMDD" with an optional release letter (e.g. "v20260416", "v20251218a"). |  | MaxLength: 32 <br />Optional: \{\} <br /> |
+| `version` _string_ | Version pins the image to a specific version or "latest".<br />For ContainerOptimizedOS: "latest" or "milestone.build.build.build" (e.g. "125.19216.104.126").<br />For Ubuntu (and the deprecated Ubuntu2404/Ubuntu2204): "latest" or "vYYYYMMDD" with an optional release letter (e.g. "v20260416", "v20251218a"). |  | MaxLength: 32 <br />Optional: \{\} <br /> |
 
 
 #### KubeletConfiguration
@@ -354,7 +358,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `clusterDNS` _string array_ | clusterDNS is a list of IP addresses for the cluster DNS server.<br />Note that not all providers may use all addresses. |  | Optional: \{\} <br /> |
-| `maxPods` _integer_ | MaxPods is an override for the maximum number of pods that can run on<br />a worker node instance. |  | Minimum: 0 <br />Optional: \{\} <br /> |
+| `maxPods` _integer_ | MaxPods is an override for the maximum number of pods that can run on<br />a worker node instance. It also sizes the node's pod alias IP range, as<br />GKE max_pods_per_node does: up to 512 pods are supported on GKE Standard<br />clusters, and values above 256 use a /22 range per node. |  | Maximum: 512 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 | `podsPerCore` _integer_ | PodsPerCore is an override for the number of pods that can run on a worker node<br />instance based on the number of cpu cores. This value cannot exceed MaxPods, so, if<br />MaxPods is a lower value, that value will be used. |  | Minimum: 0 <br />Optional: \{\} <br /> |
 | `systemReserved` _object (keys:string, values:[KubeletQuantity](#kubeletquantity))_ | SystemReserved contains resources reserved for OS system daemons and kernel memory. |  | MaxProperties: 10 <br />Optional: \{\} <br /> |
 | `kubeReserved` _object (keys:string, values:[KubeletQuantity](#kubeletquantity))_ | KubeReserved contains resources reserved for Kubernetes system components. |  | MaxProperties: 10 <br />Optional: \{\} <br /> |
@@ -365,6 +369,7 @@ _Appears in:_
 | `imageGCHighThresholdPercent` _integer_ | ImageGCHighThresholdPercent is the percent of disk usage after which image<br />garbage collection is always run. The percent is calculated by dividing this<br />field value by 100, so this field must be between 0 and 100, inclusive.<br />When specified, the value must be greater than ImageGCLowThresholdPercent. |  | Maximum: 100 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 | `imageGCLowThresholdPercent` _integer_ | ImageGCLowThresholdPercent is the percent of disk usage before which image<br />garbage collection is never run. Lowest disk usage to garbage collect to.<br />The percent is calculated by dividing this field value by 100,<br />so the field value must be between 0 and 100, inclusive.<br />When specified, the value must be less than imageGCHighThresholdPercent |  | Maximum: 100 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 | `cpuCFSQuota` _boolean_ | CPUCFSQuota enables CPU CFS quota enforcement for containers that specify CPU limits. |  | Optional: \{\} <br /> |
+| `cpuManagerPolicy` _string_ | CPUManagerPolicy is the kubelet CPU manager policy. With static, containers<br />of Guaranteed pods that request whole CPUs get exclusive cores.<br />Default: none |  | Enum: [none static] <br />Optional: \{\} <br /> |
 | `serializeImagePulls` _boolean_ | SerializeImagePulls, when enabled, tells the kubelet to pull images one at a<br />time. Must be explicitly set to false to set MaxParallelImagePulls above 1.<br />Default: true |  | Optional: \{\} <br /> |
 | `maxParallelImagePulls` _integer_ | MaxParallelImagePulls sets the maximum number of image pulls in parallel.<br />Values above 1 require SerializeImagePulls to be explicitly set to false.<br />Nodes with many DaemonSets pulling cold images concurrently (a common case<br />right after a fresh node joins the cluster) benefit most from raising this<br />above the kubelet default of 1. |  | Minimum: 1 <br />Optional: \{\} <br /> |
 | `failSwapOn` _boolean_ | FailSwapOn tells the kubelet to fail to start if swap is enabled on the node.<br />Must be explicitly set to false for memorySwap.swapBehavior LimitedSwap, unless<br />linuxNodeConfig.swapConfig creates the swap file: the provider then defaults it<br />to false for the node.<br />Default: true |  | Optional: \{\} <br /> |
@@ -444,8 +449,6 @@ _Appears in:_
 
 
 NetworkConfig holds network settings for provisioned nodes.
-The shape mirrors the Terraform google_container_node_pool network_config block
-so that operators already familiar with GKE node pools can transfer that knowledge directly.
 
 
 
@@ -455,6 +458,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `enablePrivateNodes` _boolean_ | EnablePrivateNodes controls whether provisioned nodes have internal IP addresses only<br />(no external IP). When unset, defaults to the cluster's EnablePrivateNodes setting.<br />Mirrors GKE node pool network_config.enable_private_nodes. |  | Optional: \{\} <br /> |
+| `canIpForward` _boolean_ | CanIPForward enables Compute Engine IP forwarding on all VM interfaces.<br />Defaults to false. |  | Optional: \{\} <br /> |
 | `subnetwork` _string_ | Subnetwork is the subnetwork for the primary network interface.<br />Format: projects/\{project\}/regions/\{region\}/subnetworks/\{name\}<br />When unset, defaults to the cluster's primary subnetwork.<br />Mirrors GKE node pool network_config.subnetwork. |  | Optional: \{\} <br /> |
 | `additionalNetworkInterfaces` _[AdditionalNetworkInterface](#additionalnetworkinterface) array_ | AdditionalNetworkInterfaces adds secondary network interfaces to provisioned nodes.<br />Each entry must specify a subnetwork.<br />Mirrors GKE node pool network_config.additional_node_network_configs. |  | MaxItems: 7 <br />Optional: \{\} <br /> |
 
